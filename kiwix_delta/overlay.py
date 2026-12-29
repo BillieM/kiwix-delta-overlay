@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from dataclasses import dataclass
 from typing import Any, Iterable, Protocol, Sequence
+from urllib.parse import unquote
 
 from .store import DeltaDocument, DeltaSearchHit, DeltaStore, resolve_library_alias
 
@@ -31,7 +33,7 @@ def normalize_path(path: str) -> str:
         leaf = raw
     if leaf.startswith("A/"):
         leaf = leaf[2:]
-    return normalize_title(leaf)
+    return normalize_title(unquote(leaf))
 
 
 def canonical_library(library: str) -> str:
@@ -264,48 +266,56 @@ class OverlayClient:
         self.kiwix_client = kiwix_client
 
     async def search_kiwix(
-        self,
-        query: str,
-        library: str = "all",
-        limit: int = 8,
+        self, query: str, library: str = "all", limit: int = 8,
     ) -> list[OverlaySearchHit]:
-        delta_hits = self.store.search(query=query, library=library, limit=limit)
-        zim_hits: Sequence[Any] = []
-        if self.kiwix_client is not None:
-            try:
-                zim_hits = await self.kiwix_client.search_kiwix(query=query, library=library, limit=limit)
-            except LookupError:
-                # e.g. delta-only library like "local" or "field-notes" does not exist on kiwix-serve
-                zim_hits = []
-            except Exception:
-                if delta_hits:
-                    zim_hits = []
-                else:
-                    raise
+        return await self._search(query, library, limit, wiki=False)
+
+    async def search_wikipedia(self, query: str, limit: int = 8) -> list[OverlaySearchHit]:
+        return await self._search(query, "wikipedia_en", limit, wiki=True)
+
+    async def _search(self, query: str, library: str, limit: int, *, wiki: bool) -> list[OverlaySearchHit]:
+        if not query.strip():
+            return []
+        limit = max(1, min(int(limit), 50))
+        try:
+            delta_hits = self.store.search(query=query, library=library, limit=limit)
+        except sqlite3.Error:
+            if self.kiwix_client is None:
+                raise
+            delta_hits = []
+
+        # Count unique results, not raw FTS rows. A duplicate still needs backfill.
+        if self.kiwix_client is None or len(delta_hits) >= limit:
+            local = merge_search_results(delta_hits, (), limit=limit)
+            if self.kiwix_client is None or len(local) == limit:
+                return local
+
+        try:
+            search_wiki = getattr(self.kiwix_client, "search_wikipedia", None)
+            if wiki and callable(search_wiki):
+                zim_hits = await search_wiki(query=query, limit=limit)
+            else:
+                zim_hits = await self.kiwix_client.search_kiwix(
+                    query=query, library="wikipedia" if wiki else library, limit=limit,
+                )
+        except LookupError:
+            zim_hits = []
+        except Exception:
+            if not delta_hits:
+                raise
+            zim_hits = []
         return merge_search_results(delta_hits, zim_hits, limit=limit)
 
-    async def search_wikipedia(
-        self,
-        query: str,
-        limit: int = 8,
-    ) -> list[OverlaySearchHit]:
-        delta_hits = self.store.search(query=query, library="wikipedia_en", limit=limit)
-        zim_hits: Sequence[Any] = []
-        if self.kiwix_client is not None:
-            try:
-                search_wiki_fn = getattr(self.kiwix_client, "search_wikipedia", None)
-                if callable(search_wiki_fn):
-                    zim_hits = await search_wiki_fn(query=query, limit=limit)
-                else:
-                    zim_hits = await self.kiwix_client.search_kiwix(query=query, library="wikipedia", limit=limit)
-            except LookupError:
-                zim_hits = []
-            except Exception:
-                if delta_hits:
-                    zim_hits = []
-                else:
-                    raise
-        return merge_search_results(delta_hits, zim_hits, limit=limit)
+    def _find(self, raw: str, library: str | None) -> DeltaDocument | None:
+        try:
+            doc = self.store.find_by_title_or_path(raw, library=library)
+        except sqlite3.Error:
+            if self.kiwix_client is None:
+                raise
+            doc = None
+        if doc is None and raw.strip().startswith("/delta/"):
+            raise LookupError("Local delta document missing or unavailable")
+        return doc
 
     async def get_kiwix_article(
         self,
@@ -314,7 +324,7 @@ class OverlayClient:
         section: str | None = None,
         max_chars: int = 12000,
     ) -> dict[str, Any]:
-        doc = self.store.find_by_title_or_path(title_or_path, library=library)
+        doc = self._find(title_or_path, library=library)
         if doc is not None:
             return format_delta_article(doc, section=section, max_chars=max_chars)
 
@@ -344,7 +354,7 @@ class OverlayClient:
         delta_library = library
         if delta_library is None and not raw.startswith(("/content/", "/delta/")):
             delta_library = "wikipedia_en"
-        doc = self.store.find_by_title_or_path(title_or_path, library=delta_library)
+        doc = self._find(title_or_path, library=delta_library)
         if doc is not None:
             return format_delta_article(doc, section=section, max_chars=max_chars)
 

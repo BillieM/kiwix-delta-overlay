@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -115,7 +116,7 @@ def _cmd_sync_wiki(args: argparse.Namespace) -> int:
 
 
 def _cmd_search(args: argparse.Namespace) -> int:
-    with DeltaStore(args.db) as store:
+    with DeltaStore(args.db, read_only=True) as store:
         hits = store.search(query=args.query, library=args.library, limit=args.limit)
 
     if args.json:
@@ -136,7 +137,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
 
 
 def _cmd_stats(args: argparse.Namespace) -> int:
-    with DeltaStore(args.db) as store:
+    with DeltaStore(args.db, read_only=True) as store:
         info = store.stats()
 
     if args.json:
@@ -235,7 +236,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (sqlite3.Error, OSError) as exc:
+        print(f"kiwix-delta: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

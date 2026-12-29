@@ -1,0 +1,116 @@
+import asyncio
+from contextlib import redirect_stderr
+from io import StringIO
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import AsyncMock
+
+from kiwix_delta import DeltaStore, OverlayClient
+from kiwix_delta.cli import main
+
+
+class OfflineOverlay(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name) / "guide ?#%.db"
+        self.writer = DeltaStore(self.db)
+        self.addCleanup(self.writer.close)
+        self.store = DeltaStore(self.db, read_only=True)
+        self.addCleanup(self.store.close)
+        self.backend = AsyncMock()
+        self.overlay = OverlayClient(self.store, self.backend)
+
+    def add(self, key, title="Scope", library="wikipedia_en", **extra):
+        return self.writer.upsert_document(
+            doc_id=key, source_id="sample", library=library, title=title,
+            path=f"/delta/{library}/{key}", content="telescope обзор 星図",
+            updated_at="2025-01-01", fetched_at="2025-02-02", **extra)
+
+    def test_missing_and_corrupt_cli_does_not_create_or_initialize(self):
+        for name, data in [("missing", None), ("corrupt", b"broken"), ("empty", b"")]:
+            path = self.db.parent / name
+            if data is not None:
+                path.write_bytes(data)
+            for cmd in [["stats"], ["search", "term"]]:
+                with redirect_stderr(StringIO()) as err:
+                    self.assertEqual(main(["--db", str(path), *cmd]), 1)
+                self.assertNotIn("Traceback", err.getvalue())
+                self.assertEqual(path.read_bytes() if path.exists() else None, data)
+
+    def test_read_only_tracks_committed_changes(self):
+        self.assertFalse(self.store.search("telescope"))
+        self.add("x")
+        with self.assertRaises(sqlite3.OperationalError):
+            self.store.mark_deleted("x")
+        self.assertEqual(self.store.search("telescope")[0].doc_id, "x")
+        self.writer.mark_deleted("x")
+        self.assertFalse(self.store.search("telescope"))
+
+    def test_ties_are_independent_of_insertion_order(self):
+        for key in "zba":
+            self.add(key)
+        self.assertEqual([r.doc_id for r in self.store.search("telescope")], list("abz"))
+        self.assertEqual(self.store.find_by_title_or_path("Scope").doc_id, "a")
+        self.assertEqual(self.store.find_by_title_or_path("/delta/wikipedia_en/b").doc_id, "b")
+
+    def test_unicode_aliases_and_literal_filter(self):
+        self.add("z", "Café")
+        self.add("x", library="wikipediaXen")
+        self.add("y", library="medical")
+        for word in ["обзор", "星図", "Café"]:
+            self.assertEqual([h.doc_id for h in self.store.search(word, "wiki")], ["z"])
+        self.assertEqual(self.store.search("星図", "medical")[0].doc_id, "y")
+        self.assertFalse(self.store.search("telescope", "%"))
+        self.assertEqual(self.store.find_by_title_or_path("/content/wikipedia_en/A/Caf%C3%A9").doc_id, "z")
+
+    def test_metadata_change_and_corrupt_json(self):
+        self.add("x", metadata={"v": 1})
+        changed, doc = self.add("x", metadata={"v": 2})
+        self.assertTrue(changed)
+        self.assertEqual(doc.metadata, {"v": 2})
+        self.assertFalse(self.add("x", metadata={"v": 2})[0])
+        with self.writer._conn:
+            self.writer._conn.execute("UPDATE documents SET metadata_json='{'")
+        self.assertEqual(self.store.get("x").metadata, {})
+
+    async def test_full_local_results_do_not_wait_for_backend(self):
+        self.add("x")
+        for method in [self.overlay.search_kiwix, self.overlay.search_wikipedia]:
+            hits = await method("telescope", limit=1)
+            self.assertEqual([h.origin for h in hits], ["delta"])
+        self.assertFalse(self.backend.mock_calls)
+
+    async def test_duplicate_rows_still_backfill(self):
+        self.add("x")
+        self.add("y")
+        self.backend.search_kiwix.return_value = [dict(title="Extra", library="wiki", path="/content/wiki/Extra")]
+        hits = await self.overlay.search_kiwix("telescope", limit=2)
+        self.assertEqual([h.title for h in hits], ["Scope", "Extra"])
+
+    async def test_timeout_keeps_local_results_and_cancel_propagates(self):
+        self.add("x")
+        self.backend.search_wikipedia.side_effect = TimeoutError
+        self.assertEqual(len(await self.overlay.search_wikipedia("telescope")), 1)
+        self.backend.search_wikipedia.side_effect = asyncio.CancelledError
+        with self.assertRaises(asyncio.CancelledError):
+            await self.overlay.search_wikipedia("telescope")
+
+    async def test_missing_delta_path_never_sent_to_backend(self):
+        self.add("x")
+        for method in [self.overlay.get_wikipedia_article, self.overlay.get_kiwix_article]:
+            with self.assertRaises(LookupError):
+                await method("/delta/wikipedia_en/Scope")
+        self.assertFalse(self.backend.mock_calls)
+
+    async def test_broken_index_fallback_and_standalone_error(self):
+        self.writer._conn.execute("DROP TABLE documents_fts")
+        self.backend.search_kiwix.return_value = [dict(title="Moon", library="wiki", path="/content/wiki/Moon")]
+        self.assertEqual((await self.overlay.search_kiwix("moon"))[0].origin, "zim")
+        with self.assertRaises(sqlite3.Error):
+            await OverlayClient(self.store).search_kiwix("moon")
+        self.writer._conn.execute("DROP TABLE documents")
+        self.backend.get_kiwix_article.return_value = dict(title="Moon", library="wiki_2025-04")
+        self.assertEqual((await self.overlay.get_kiwix_article("Moon"))["fetched_at"], "2025-04")

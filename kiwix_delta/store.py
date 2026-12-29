@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "kiwix-delta" / "delta.db"
 
@@ -136,8 +137,7 @@ def resolve_library_alias(library: str | None) -> str | None:
 
 def _tokenize_fts_query(query: str) -> list[str]:
     # Extract alphanumeric/underscore/apostrophe tokens safely for FTS5 MATCH.
-    tokens = re.findall(r"[0-9A-Za-z_']+", query)
-    return [t for t in tokens if t]
+    return re.findall(r"[^\W_]+(?:['_]\w+)*", query)
 
 
 def _build_fts_match(query: str, *, use_or: bool = False) -> str:
@@ -245,18 +245,33 @@ class SyncState:
 class DeltaStore:
     """SQLite FTS5 store backing the kiwix-delta overlay."""
 
-    def __init__(self, db_path: str | Path | None = None) -> None:
+    def __init__(self, db_path: str | Path | None = None, *, read_only: bool = False) -> None:
         resolved = Path(db_path or os.environ.get("KIWIX_DELTA_DB") or DEFAULT_DB_PATH).expanduser()
         self.db_path = resolved
-        if str(resolved) != ":memory:":
-            resolved.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(resolved), check_same_thread=False)
+        if read_only:
+            # URI quoting matters for literal '?' and '#' in filenames. Keep WAL
+            # visibility for concurrent syncs, so do not assume an immutable DB.
+            self._conn = sqlite3.connect(resolved.absolute().as_uri() + "?mode=ro", uri=True,
+                                         timeout=0.05, check_same_thread=False)
+        else:
+            if str(resolved) != ":memory:":
+                resolved.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(resolved), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA busy_timeout=5000")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self.init_schema()
+        try:
+            if read_only:
+                self._conn.execute("PRAGMA query_only=ON")
+                self._conn.execute("SELECT doc_id, normalized_title FROM documents LIMIT 0")
+                self._conn.execute("SELECT doc_id FROM documents_fts LIMIT 0")
+            else:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.execute("PRAGMA synchronous=NORMAL")
+                self._conn.execute("PRAGMA busy_timeout=5000")
+                self._conn.execute("PRAGMA foreign_keys=ON")
+                self.init_schema()
+        except Exception:
+            self._conn.close()
+            raise
 
     def init_schema(self) -> None:
         with self._conn:
@@ -277,7 +292,7 @@ class DeltaStore:
             meta = json.loads(row["metadata_json"] or "{}")
             if not isinstance(meta, dict):
                 meta = {}
-        except json.JSONDecodeError:
+        except (ValueError, TypeError, RecursionError):
             meta = {}
         return DeltaDocument(
             doc_id=row["doc_id"],
@@ -427,6 +442,8 @@ class DeltaStore:
         if (
             existing is not None
             and not existing.deleted
+            and existing.source_id == source_id
+            and (metadata is None or existing.metadata == meta_dict)
             and existing.sha256 == digest
             and existing.title == title
             and existing.library == library
@@ -591,8 +608,9 @@ class DeltaStore:
 
         # 1) Exact doc_id or path match
         row = self._conn.execute(
-            "SELECT * FROM documents WHERE (doc_id = ? OR path = ?) AND deleted = 0 LIMIT 1",
-            (raw, raw),
+            """SELECT * FROM documents WHERE (doc_id = ? OR path = ?) AND deleted = 0
+               ORDER BY (doc_id = ?) DESC, updated_at DESC, doc_id LIMIT 1""",
+            (raw, raw, raw),
         ).fetchone()
         if row:
             return self._row_to_doc(row)
@@ -605,15 +623,12 @@ class DeltaStore:
             parts = rest.split("/", 1)
             if not inferred_lib and len(parts) == 2:
                 inferred_lib = parts[0]
-            candidate_title = parts[1] if len(parts) == 2 else parts[0]
+            candidate_title = unquote(parts[1]) if len(parts) == 2 else parts[0]
             if candidate_title.startswith("A/"):
                 candidate_title = candidate_title[2:]
         elif raw.startswith("/delta/"):
-            rest = raw[len("/delta/") :].strip("/")
-            parts = rest.split("/", 1)
-            if not inferred_lib and len(parts) == 2:
-                inferred_lib = parts[0]
-            candidate_title = parts[1] if len(parts) == 2 else parts[0]
+            # A removed local path must not silently resolve to a different title.
+            return None
         norm = normalize_lookup_title(candidate_title)
         lib_filter = resolve_library_alias(inferred_lib)
 
@@ -622,11 +637,11 @@ class DeltaStore:
                 """
                 SELECT * FROM documents
                 WHERE normalized_title = ? AND deleted = 0
-                  AND (LOWER(library) = ? OR LOWER(library) LIKE ?)
-                ORDER BY updated_at DESC
+                  AND (instr(LOWER(library), ?) > 0 OR LOWER(library) = ?)
+                ORDER BY updated_at DESC, doc_id
                 LIMIT 1
                 """,
-                (norm, lib_filter, f"%{lib_filter}%"),
+                (norm, lib_filter, (inferred_lib or "").strip().lower()),
             ).fetchone()
             return self._row_to_doc(row) if row else None
 
@@ -634,7 +649,7 @@ class DeltaStore:
             """
             SELECT * FROM documents
             WHERE normalized_title = ? AND deleted = 0
-            ORDER BY updated_at DESC
+            ORDER BY updated_at DESC, doc_id
             LIMIT 1
             """,
             (norm,),
@@ -658,11 +673,12 @@ class DeltaStore:
         if not match_expr:
             return []
 
-        hits = self._run_fts_query(match_expr, lib_filter, limit)
+        requested = (library or "").strip().lower()
+        hits = self._run_fts_query(match_expr, lib_filter, limit, requested)
         if not hits and " " in match_expr:
             # Soft fallback to OR if strict AND returned no hits
             or_expr = _build_fts_match(q, use_or=True)
-            hits = self._run_fts_query(or_expr, lib_filter, limit)
+            hits = self._run_fts_query(or_expr, lib_filter, limit, requested)
         return hits
 
     def _run_fts_query(
@@ -670,12 +686,13 @@ class DeltaStore:
         match_expr: str,
         lib_filter: str | None,
         limit: int,
+        requested: str,
     ) -> list[DeltaSearchHit]:
         params: list[Any] = [match_expr]
         lib_clause = ""
         if lib_filter:
-            lib_clause = "AND (LOWER(d.library) = ? OR LOWER(d.library) LIKE ?)"
-            params.extend([lib_filter, f"%{lib_filter}%"])
+            lib_clause = "AND (instr(LOWER(d.library), ?) > 0 OR LOWER(d.library) = ?)"
+            params.extend([lib_filter, requested])
         params.append(limit)
 
         sql = f"""
@@ -696,13 +713,10 @@ class DeltaStore:
             WHERE documents_fts MATCH ?
               AND d.deleted = 0
               {lib_clause}
-            ORDER BY rank ASC, d.updated_at DESC
+            ORDER BY rank ASC, d.updated_at DESC, d.doc_id
             LIMIT ?
         """
-        try:
-            rows = self._conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError:
-            return []
+        rows = self._conn.execute(sql, params).fetchall()
 
         results: list[DeltaSearchHit] = []
         for r in rows:
@@ -759,13 +773,13 @@ class DeltaStore:
         by_library = {
             r["library"]: r["cnt"]
             for r in self._conn.execute(
-                "SELECT library, COUNT(*) AS cnt FROM documents WHERE deleted = 0 GROUP BY library ORDER BY cnt DESC"
+                "SELECT library, COUNT(*) AS cnt FROM documents WHERE deleted = 0 GROUP BY library ORDER BY cnt DESC, library"
             ).fetchall()
         }
         by_source = {
             r["source_id"]: r["cnt"]
             for r in self._conn.execute(
-                "SELECT source_id, COUNT(*) AS cnt FROM documents WHERE deleted = 0 GROUP BY source_id ORDER BY cnt DESC"
+                "SELECT source_id, COUNT(*) AS cnt FROM documents WHERE deleted = 0 GROUP BY source_id ORDER BY cnt DESC, source_id"
             ).fetchall()
         }
 
