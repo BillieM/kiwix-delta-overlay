@@ -29,8 +29,8 @@ Run the sync again to see the unchanged file skipped. Running `python3 -m kiwix_
 
 - Choose a persistent location with `KIWIX_DELTA_DB` or `kiwix-delta --db PATH`. The default is `~/.local/share/kiwix-delta/delta.db`.
 - For each directory use a distinct, stable source and library, for example `kiwix-delta sync-local ./guides --source field-guides --library guides --ext .md,.txt`. A sync treats the selected files as the complete current contents of that source. Reusing a source for another directory or narrowing the extension filter can mark previous documents deleted.
-- Files over 2 MiB are skipped. Local indexing ignores hidden files and symlinks. By default it can include configuration files such as JSON and YAML. Only index material you intend to expose to readers. The database contains text and local paths in plain form.
-- Deleted documents disappear from search. `kiwix-delta prune --older-than-days 30` removes old deletion records. Keep the original documents backed up independently.
+- Files over 2 MiB are skipped and any previously indexed version is removed from delta search. Local indexing ignores hidden files and symlinks. By default it can include configuration files such as JSON and YAML. Only index material you intend to expose to readers. The database contains text and local paths in plain form.
+- Tombstones remove documents from delta search and lookup. The overlay can still return an older copy from a static ZIM. `kiwix-delta prune --older-than-days 30` removes old deletion records. Keep the original documents backed up independently.
 
 ## Optional Wikipedia updates
 

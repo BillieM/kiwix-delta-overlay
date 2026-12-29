@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Protocol, Sequence
+from urllib.parse import unquote
 
 from .store import DeltaDocument, DeltaSearchHit, DeltaStore, resolve_library_alias
 
@@ -18,7 +19,7 @@ def normalize_title(title: str) -> str:
 
 def normalize_path(path: str) -> str:
     """Extract normalized leaf slug from a `/content/<book>/...` or `/delta/<lib>/...` path."""
-    raw = path.strip().rstrip("/")
+    raw = unquote(path.strip()).rstrip("/")
     if not raw:
         return ""
     if raw.startswith("/content/"):
@@ -37,25 +38,7 @@ def normalize_path(path: str) -> str:
 def canonical_library(library: str) -> str:
     """Map concrete ZIM book IDs (e.g. `wikipedia_en_all_maxi_2026-08`) to stable family names."""
     low = (library or "").strip().lower()
-    if not low:
-        return ""
-    low = _ZIM_DATE_RE.sub("", low)
-    if low.startswith("wikipedia_en"):
-        return "wikipedia_en"
-    if low.startswith("archlinux"):
-        return "archlinux"
-    if low.startswith("developer.mozilla.org"):
-        return "developer.mozilla.org"
-    if low.startswith("zimgit-post-disaster"):
-        return "zimgit-post-disaster"
-    if low.startswith("libretexts.org_en_med"):
-        return "libretexts.org_en_med"
-    if low.startswith("medcoe.army.mil_en_borden"):
-        return "medcoe.army.mil_en_borden"
-    if low.startswith("3dprinting.stackexchange"):
-        return "3dprinting.stackexchange"
-    aliased = resolve_library_alias(low)
-    return aliased or low
+    return resolve_library_alias(low) or low
 
 
 def infer_zim_date(library: str) -> str:
@@ -108,22 +91,27 @@ class KiwixBackendProtocol(Protocol):
     ) -> dict[str, Any]: ...
 
 
-def _extract_markdown_sections(content: str) -> tuple[list[str], list[tuple[str, str]]]:
+def _extract_markdown_sections(content: str) -> tuple[list[str], list[tuple[tuple[str, ...], str]]]:
     sections: list[str] = []
-    blocks: list[tuple[str, str]] = []
-    current = "Lead"
+    blocks: list[tuple[tuple[str, ...], str]] = []
+    current = ("Lead",)
+    ancestors: list[tuple[int, str]] = []
     buf: list[str] = []
 
     for line in content.splitlines():
-        m = re.match(r"^(#{2,5})\s+(.+?)\s*$", line)
+        m = re.match(r"^(#{2,6})\s+(.+?)\s*$", line)
         if m:
             if buf:
                 blocks.append((current, "\n".join(buf).strip()))
                 buf = []
             heading = m.group(2).strip()
-            if len(m.group(1)) == 2:
+            level = len(m.group(1))
+            while ancestors and ancestors[-1][0] >= level:
+                ancestors.pop()
+            ancestors.append((level, heading))
+            if level == 2:
                 sections.append(heading)
-            current = heading
+            current = tuple(name for _, name in ancestors)
             buf.append(line)
         else:
             buf.append(line)
@@ -139,12 +127,12 @@ def format_delta_article(
     max_chars: int = 12000,
 ) -> dict[str, Any]:
     """Format a `DeltaDocument` to match `KiwixClient.get_kiwix_article()` + provenance."""
-    max_chars = max(500, min(int(max_chars), 50000))
+    max_chars = max(0, min(int(max_chars), 50000))
     sections, blocks = _extract_markdown_sections(doc.content)
 
     if section:
         needle = section.strip().lower()
-        filtered = [txt for sec, txt in blocks if needle in sec.lower() and txt]
+        filtered = [txt for sec, txt in blocks if txt and any(needle in name.lower() for name in sec)]
         if not filtered:
             avail = ", ".join(sections[:25]) or "none"
             body = f"Section matching {section!r} not found. Available sections: {avail}"
@@ -156,12 +144,16 @@ def format_delta_article(
     truncated = False
     if len(body) > max_chars:
         truncated = True
-        cut = body[:max_chars].rsplit("\n", 1)[0]
-        if len(cut) < max_chars * 0.7:
-            cut = body[:max_chars]
-        body = cut.rstrip() + "\n\n...[truncated]"
+        suffix = "\n\n...[truncated]"
         if sections:
-            body += "\nAvailable sections: " + ", ".join(sections[:30])
+            listing = "\nAvailable sections: " + ", ".join(sections[:30])
+            if len(listing) + len(suffix) <= max_chars // 3:
+                suffix += listing
+        budget = max(0, max_chars - len(suffix))
+        cut = body[:budget].rsplit("\n", 1)[0]
+        if len(cut) < budget * 0.7:
+            cut = body[:budget]
+        body = cut.rstrip() + suffix[:max_chars]
 
     return {
         "title": doc.title,
@@ -262,6 +254,9 @@ class OverlayClient:
     ) -> None:
         self.store = store
         self.kiwix_client = kiwix_client
+
+    def list_delta_libraries(self) -> list[dict[str, Any]]:
+        return self.store.list_delta_libraries()
 
     async def search_kiwix(
         self,

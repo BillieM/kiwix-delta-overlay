@@ -7,14 +7,72 @@ import json
 import os
 import re
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "kiwix-delta" / "delta.db"
 
+# Keep domain membership in sync with kiwix_mcp.client.
+_LIBRARY_GROUPS = {
+    "medical": [
+        "mdwiki", "medlineplus", "nhs.uk_en_medicines", "libretexts.org_en_med",
+        "wwwnc.cdc.gov", "medicalsciences.stackexchange", "irp.fas.org_en_military-medicine",
+    ],
+    "repair": [
+        "mechanics.stackexchange", "ifixit", "diy.stackexchange", "electronics.stackexchange",
+        "engineering.stackexchange",
+    ],
+    "survival": [
+        "ready.gov", "cd3wdproject", "energypedia", "appropedia",
+        "outdoors.stackexchange", "ham.stackexchange", "gardening.stackexchange",
+        "cooking.stackexchange", "based.cooking", "foss.cooking", "armypubs",
+    ],
+    "coding": [
+        "stackoverflow", "superuser", "askubuntu", "serverfault", "unix.stackexchange",
+        "archlinux", "mankier", "openwrt", "developer.mozilla", "devdocs_",
+        "security.stackexchange", "networkengineering.stackexchange", "dba.stackexchange",
+        "raspberrypi.stackexchange", "arduino.stackexchange", "robotics.stackexchange",
+        "devhints", "cheatography",
+    ],
+    "science": [
+        "libretexts.org_en_", "physics.stackexchange", "chemistry.stackexchange",
+        "biology.stackexchange", "math.stackexchange", "earthscience.stackexchange",
+        "astronomy.stackexchange", "gis.stackexchange", "wikispecies", "wikibooks", "wikiversity",
+    ],
+    "general": [
+        "wikipedia_en", "wikivoyage", "wikisource", "law.stackexchange",
+        "history.stackexchange", "money.stackexchange",
+    ],
+}
+
+_LARGE_ARCHIVES = ("stackoverflow", "gutenberg", "survivorlibrary", "khanacademy")
 _LIBRARY_ALIASES: dict[str, str] = {
+    **{prefix.split(".")[0]: prefix for group in _LIBRARY_GROUPS.values()
+       for prefix in group if prefix.endswith(".stackexchange")},
+    "bicycles": "bicycles.stackexchange",
+    "woodworking": "woodworking.stackexchange",
+    "3dprinting": "3dprinting.stackexchange",
+    "pets": "pets.stackexchange",
+    **{name: name for name in (
+        *_LARGE_ARCHIVES, "ifixit", "mdwiki", "medlineplus", "energypedia", "appropedia",
+        "mankier", "openwrt", "superuser", "askubuntu", "serverfault", "armypubs",
+        "wikispecies", "wikiversity", "wikivoyage", "wikiquote", "wiktionary", "wikisource",
+        "wikibooks", "cheatography", "devhints", "based.cooking", "foss.cooking",
+    )},
+    "nhs": "nhs.uk_en_medicines",
+    "cdc": "wwwnc.cdc.gov",
+    "ready": "ready.gov",
+    "cd3wd": "cd3wdproject",
+    "lowtech": "solar.lowtechmagazine",
+    "usda": "usda-2015",
+    "food": "zimgit-food-preparation",
+    "python": "devdocs_en_python",
+    "rust": "devdocs_en_rust",
     "wiki": "wikipedia_en",
     "wikipedia": "wikipedia_en",
     "archwiki": "archlinux",
@@ -23,19 +81,56 @@ _LIBRARY_ALIASES: dict[str, str] = {
     "osm": "openstreetmap",
     "openstreetmap": "openstreetmap",
     "disaster": "zimgit-post-disaster",
-    "survival": "zimgit-post-disaster",
     "post-disaster": "zimgit-post-disaster",
-    "medical": "libretexts.org_en_med",
     "medicine": "libretexts.org_en_med",
     "borden": "medcoe.army.mil_en_borden",
-    "military-med": "medcoe.army.mil_en_borden",
+    "military-med": "irp.fas.org_en_military-medicine",
     "3dprint": "3dprinting.stackexchange",
     "3d-printing": "3dprinting.stackexchange",
 }
 
+_CANONICAL_FAMILIES = tuple(sorted(set(_LIBRARY_ALIASES.values()), key=len, reverse=True))
+
+_REQUIRED_SCHEMA_OBJECTS = frozenset({
+    "documents",
+    "documents_fts",
+    "sync_state",
+    "idx_documents_source_deleted",
+    "idx_documents_library_deleted",
+    "idx_documents_norm_title_deleted",
+    "idx_documents_path_deleted",
+    "idx_sync_state_doc",
+    "idx_sync_state_source",
+})
+
+
+def _matches_alias_family(book_id: str, family: str) -> bool:
+    name = book_id.lower()
+    if name == family or name.startswith(family + "_") or name.startswith(family + "."):
+        return True
+    needle = "." + family
+    start = 0
+    while True:
+        idx = name.find(needle, start)
+        if idx == -1:
+            return False
+        end = idx + len(needle)
+        if end == len(name) or name[end] in ("_", "."):
+            return True
+        start = idx + 1
+
+
+def _matches_family(book_id: str, family: str) -> bool:
+    # Some website IDs include a subdomain (e.g. www.ready.gov).
+    # Do not let networkengineering match engineering, or math match mathoverflow.
+    name = book_id.lower()
+    return name.startswith(family) or "." + family in name
+
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS documents (
     doc_id TEXT PRIMARY KEY,
+    fts_rowid INTEGER,
     source_id TEXT NOT NULL,
     library TEXT NOT NULL,
     title TEXT NOT NULL,
@@ -88,6 +183,8 @@ CREATE TABLE IF NOT EXISTS sync_state (
     PRIMARY KEY (source_id, item_key)
 );
 
+CREATE INDEX IF NOT EXISTS idx_sync_state_doc ON sync_state(doc_id);
+
 CREATE INDEX IF NOT EXISTS idx_sync_state_source
     ON sync_state(source_id);
 """
@@ -117,26 +214,29 @@ def resolve_library_alias(library: str | None) -> str | None:
     if raw in ("", "all", "*"):
         return None
     base = _ZIM_DATE_SUFFIX_RE.sub("", raw)
-    if base.startswith("wikipedia_en"):
-        return "wikipedia_en"
-    if base.startswith("archlinux"):
-        return "archlinux"
-    if base.startswith("developer.mozilla.org"):
-        return "developer.mozilla.org"
-    if base.startswith("zimgit-post-disaster"):
-        return "zimgit-post-disaster"
-    if base.startswith("libretexts.org_en_med"):
-        return "libretexts.org_en_med"
-    if base.startswith("medcoe.army.mil_en_borden"):
-        return "medcoe.army.mil_en_borden"
-    if base.startswith("3dprinting.stackexchange"):
-        return "3dprinting.stackexchange"
-    return _LIBRARY_ALIASES.get(base, _LIBRARY_ALIASES.get(raw, base))
+    if base in _LIBRARY_GROUPS:
+        return base
+    if base in _LIBRARY_ALIASES:
+        return _LIBRARY_ALIASES[base]
+    for family in _CANONICAL_FAMILIES:
+        if _matches_alias_family(base, family):
+            return family
+    return base
+
+
+def matches_library(library: str, requested: str | None) -> bool:
+    key = resolve_library_alias(requested)
+    if key is None:
+        return True
+    canonical = resolve_library_alias(library)
+    if canonical == key:
+        return True
+    return any(_matches_family(canonical or "", prefix) for prefix in _LIBRARY_GROUPS.get(key, ()))
 
 
 def _tokenize_fts_query(query: str) -> list[str]:
     # Extract alphanumeric/underscore/apostrophe tokens safely for FTS5 MATCH.
-    tokens = re.findall(r"[0-9A-Za-z_']+", query)
+    tokens = re.findall(r"[\w']+", query)
     return [t for t in tokens if t]
 
 
@@ -242,6 +342,15 @@ class SyncState:
     fetched_at: str
 
 
+def _locked(method):
+    """Keep reads, writes and commit/rollback together on the shared connection."""
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
 class DeltaStore:
     """SQLite FTS5 store backing the kiwix-delta overlay."""
 
@@ -250,18 +359,40 @@ class DeltaStore:
         self.db_path = resolved
         if str(resolved) != ":memory:":
             resolved.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(resolved), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA busy_timeout=5000")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self.init_schema()
+        self._lock = threading.RLock()
+        with self._lock:
+            self._conn = sqlite3.connect(str(resolved), check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.create_function("matches_library", 2, matches_library, deterministic=True)
+            self.init_schema()
 
+    @_locked
     def init_schema(self) -> None:
+        existing_objects = {
+            r["name"]
+            for r in self._conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")
+        }
+        if _REQUIRED_SCHEMA_OBJECTS.issubset(existing_objects):
+            columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(documents)")}
+            if "fts_rowid" in columns:
+                return
         with self._conn:
             self._conn.executescript(_SCHEMA_SQL)
+            # Legacy FTS IDs were allocated independently on every rewrite.
+            # Persist the mapping so VACUUM can renumber documents safely.
+            self._conn.execute("BEGIN IMMEDIATE")
+            if "fts_rowid" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(documents)")}:
+                self._conn.execute("ALTER TABLE documents ADD COLUMN fts_rowid INTEGER")
+                self._conn.executemany(
+                    "UPDATE documents SET fts_rowid = ? WHERE doc_id = ?",
+                    self._conn.execute("SELECT rowid, doc_id FROM documents_fts"),
+                )
 
+    @_locked
     def close(self) -> None:
         self._conn.close()
 
@@ -313,6 +444,7 @@ class DeltaStore:
             fetched_at=row["fetched_at"],
         )
 
+    @_locked
     def get_sync_state(self, source_id: str, item_key: str) -> SyncState | None:
         row = self._conn.execute(
             "SELECT * FROM sync_state WHERE source_id = ? AND item_key = ?",
@@ -320,6 +452,7 @@ class DeltaStore:
         ).fetchone()
         return self._row_to_sync_state(row) if row else None
 
+    @_locked
     def list_sync_state(self, source_id: str) -> dict[str, SyncState]:
         rows = self._conn.execute(
             "SELECT * FROM sync_state WHERE source_id = ?",
@@ -327,6 +460,7 @@ class DeltaStore:
         ).fetchall()
         return {r["item_key"]: self._row_to_sync_state(r) for r in rows}
 
+    @_locked
     def touch_sync_state(
         self,
         source_id: str,
@@ -388,6 +522,7 @@ class DeltaStore:
                     ),
                 )
 
+    @_locked
     def upsert_document(
         self,
         *,
@@ -427,6 +562,8 @@ class DeltaStore:
         if (
             existing is not None
             and not existing.deleted
+            and existing.source_id == source_id
+            and existing.metadata == meta_dict
             and existing.sha256 == digest
             and existing.title == title
             and existing.library == library
@@ -439,6 +576,8 @@ class DeltaStore:
             state = self.get_sync_state(source_id, key)
             if (
                 state is None
+                or state.doc_id != doc_id
+                or state.sha256 != digest
                 or state.etag != etag
                 or state.last_modified != last_modified
                 or state.revid != (revid or existing.revid)
@@ -501,13 +640,17 @@ class DeltaStore:
                     meta_json,
                 ),
             )
-            self._conn.execute("DELETE FROM documents_fts WHERE doc_id = ?", (doc_id,))
-            self._conn.execute(
+            cursor = self._conn.execute(
                 """
-                INSERT INTO documents_fts (doc_id, library, title, summary, content)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO documents_fts (rowid, doc_id, library, title, summary, content)
+                SELECT fts_rowid, doc_id, library, title, summary, content
+                FROM documents WHERE doc_id = ?
                 """,
-                (doc_id, library, title, summary, content),
+                (doc_id,),
+            )
+            self._conn.execute(
+                "UPDATE documents SET fts_rowid = ? WHERE doc_id = ? AND (fts_rowid IS NULL OR fts_rowid != ?)",
+                (cursor.lastrowid, doc_id, cursor.lastrowid),
             )
             self._conn.execute(
                 """
@@ -543,6 +686,7 @@ class DeltaStore:
         assert doc is not None
         return True, doc
 
+    @_locked
     def mark_deleted(
         self,
         doc_id: str,
@@ -554,24 +698,30 @@ class DeltaStore:
         """Record a deletion tombstone and evict the document from FTS5."""
         ts = deleted_at or utc_now_iso()
         with self._conn:
+            if source_id and item_key:
+                self._conn.execute(
+                    "DELETE FROM sync_state WHERE source_id = ? AND item_key = ? AND doc_id = ?",
+                    (source_id, item_key, doc_id),
+                )
+                if self._conn.execute("SELECT 1 FROM sync_state WHERE doc_id = ?", (doc_id,)).fetchone():
+                    return False
+            else:
+                self._conn.execute("DELETE FROM sync_state WHERE doc_id = ?", (doc_id,))
+            self._conn.execute(
+                "DELETE FROM documents_fts WHERE rowid = (SELECT fts_rowid FROM documents WHERE doc_id = ?)",
+                (doc_id,),
+            )
             cur = self._conn.execute(
                 """
                 UPDATE documents
-                SET deleted = 1, deleted_at = ?, fetched_at = ?
+                SET deleted = 1, deleted_at = ?, fetched_at = ?, fts_rowid = NULL
                 WHERE doc_id = ? AND deleted = 0
                 """,
                 (ts, ts, doc_id),
             )
-            self._conn.execute("DELETE FROM documents_fts WHERE doc_id = ?", (doc_id,))
-            if source_id and item_key:
-                self._conn.execute(
-                    "DELETE FROM sync_state WHERE source_id = ? AND item_key = ?",
-                    (source_id, item_key),
-                )
-            else:
-                self._conn.execute("DELETE FROM sync_state WHERE doc_id = ?", (doc_id,))
         return cur.rowcount > 0
 
+    @_locked
     def get(self, doc_id: str, *, include_deleted: bool = False) -> DeltaDocument | None:
         sql = "SELECT * FROM documents WHERE doc_id = ?"
         if not include_deleted:
@@ -579,6 +729,7 @@ class DeltaStore:
         row = self._conn.execute(sql, (doc_id,)).fetchone()
         return self._row_to_doc(row) if row else None
 
+    @_locked
     def find_by_title_or_path(
         self,
         title_or_path: str,
@@ -591,13 +742,15 @@ class DeltaStore:
 
         # 1) Exact doc_id or path match
         row = self._conn.execute(
-            "SELECT * FROM documents WHERE (doc_id = ? OR path = ?) AND deleted = 0 LIMIT 1",
-            (raw, raw),
+            "SELECT * FROM documents WHERE (doc_id = ? OR path IN (?, ?)) "
+            "AND deleted = 0 AND matches_library(library, ?) LIMIT 1",
+            (raw, raw, unquote(raw), library),
         ).fetchone()
         if row:
             return self._row_to_doc(row)
 
         # 2) Match normalized title (optionally filtered by library)
+        raw = unquote(raw)
         candidate_title = raw
         inferred_lib = library
         if raw.startswith("/content/"):
@@ -615,32 +768,27 @@ class DeltaStore:
                 inferred_lib = parts[0]
             candidate_title = parts[1] if len(parts) == 2 else parts[0]
         norm = normalize_lookup_title(candidate_title)
-        lib_filter = resolve_library_alias(inferred_lib)
-
-        if lib_filter:
-            row = self._conn.execute(
-                """
-                SELECT * FROM documents
-                WHERE normalized_title = ? AND deleted = 0
-                  AND (LOWER(library) = ? OR LOWER(library) LIKE ?)
-                ORDER BY updated_at DESC
-                LIMIT 1
-                """,
-                (norm, lib_filter, f"%{lib_filter}%"),
-            ).fetchone()
-            return self._row_to_doc(row) if row else None
-
         row = self._conn.execute(
             """
             SELECT * FROM documents
-            WHERE normalized_title = ? AND deleted = 0
-            ORDER BY updated_at DESC
-            LIMIT 1
+            WHERE normalized_title = ? AND deleted = 0 AND matches_library(library, ?)
+            ORDER BY updated_at DESC LIMIT 1
             """,
-            (norm,),
+            (norm, inferred_lib),
         ).fetchone()
         return self._row_to_doc(row) if row else None
 
+    @_locked
+    def list_delta_libraries(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT library, COUNT(*) AS n FROM documents WHERE deleted = 0 GROUP BY library ORDER BY library"
+        )
+        return [
+            {"id": row["library"], "name": row["library"], "count": row["n"], "source": "delta"}
+            for row in rows
+        ]
+
+    @_locked
     def search(
         self,
         query: str,
@@ -665,6 +813,7 @@ class DeltaStore:
             hits = self._run_fts_query(or_expr, lib_filter, limit)
         return hits
 
+    @_locked
     def _run_fts_query(
         self,
         match_expr: str,
@@ -674,8 +823,8 @@ class DeltaStore:
         params: list[Any] = [match_expr]
         lib_clause = ""
         if lib_filter:
-            lib_clause = "AND (LOWER(d.library) = ? OR LOWER(d.library) LIKE ?)"
-            params.extend([lib_filter, f"%{lib_filter}%"])
+            lib_clause = "AND matches_library(d.library, ?)"
+            params.append(lib_filter)
         params.append(limit)
 
         sql = f"""
@@ -699,10 +848,7 @@ class DeltaStore:
             ORDER BY rank ASC, d.updated_at DESC
             LIMIT ?
         """
-        try:
-            rows = self._conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError:
-            return []
+        rows = self._conn.execute(sql, params).fetchall()
 
         results: list[DeltaSearchHit] = []
         for r in rows:
@@ -725,6 +871,7 @@ class DeltaStore:
             )
         return results
 
+    @_locked
     def prune(self, *, older_than_days: int = 30, vacuum: bool = False) -> dict[str, int]:
         """Permanently purge tombstoned documents older than `older_than_days`."""
         days = max(0, int(older_than_days))
@@ -749,6 +896,7 @@ class DeltaStore:
             self._conn.execute("VACUUM")
         return {"purged_tombstones": purged}
 
+    @_locked
     def stats(self) -> dict[str, Any]:
         active = self._conn.execute("SELECT COUNT(*) FROM documents WHERE deleted = 0").fetchone()[0]
         tombstones = self._conn.execute("SELECT COUNT(*) FROM documents WHERE deleted = 1").fetchone()[0]
