@@ -1,0 +1,786 @@
+"""SQLite FTS5 incremental document store for kiwix-delta."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "kiwix-delta" / "delta.db"
+
+_LIBRARY_ALIASES: dict[str, str] = {
+    "wiki": "wikipedia_en",
+    "wikipedia": "wikipedia_en",
+    "archwiki": "archlinux",
+    "arch": "archlinux",
+    "mdn": "developer.mozilla.org",
+    "osm": "openstreetmap",
+    "openstreetmap": "openstreetmap",
+    "disaster": "zimgit-post-disaster",
+    "survival": "zimgit-post-disaster",
+    "post-disaster": "zimgit-post-disaster",
+    "medical": "libretexts.org_en_med",
+    "medicine": "libretexts.org_en_med",
+    "borden": "medcoe.army.mil_en_borden",
+    "military-med": "medcoe.army.mil_en_borden",
+    "3dprint": "3dprinting.stackexchange",
+    "3d-printing": "3dprinting.stackexchange",
+}
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS documents (
+    doc_id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL,
+    library TEXT NOT NULL,
+    title TEXT NOT NULL,
+    normalized_title TEXT NOT NULL,
+    path TEXT NOT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    revid TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    deleted_at TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_documents_source_deleted
+    ON documents(source_id, deleted);
+
+CREATE INDEX IF NOT EXISTS idx_documents_library_deleted
+    ON documents(library, deleted);
+
+CREATE INDEX IF NOT EXISTS idx_documents_norm_title_deleted
+    ON documents(normalized_title, deleted);
+
+CREATE INDEX IF NOT EXISTS idx_documents_path_deleted
+    ON documents(path, deleted);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
+    doc_id UNINDEXED,
+    library UNINDEXED,
+    title,
+    summary,
+    content,
+    tokenize='porter unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    source_id TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    doc_id TEXT NOT NULL DEFAULT '',
+    etag TEXT NOT NULL DEFAULT '',
+    last_modified TEXT NOT NULL DEFAULT '',
+    revid TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL DEFAULT '',
+    mtime_ns INTEGER,
+    size_bytes INTEGER,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (source_id, item_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_state_source
+    ON sync_state(source_id);
+"""
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def normalize_lookup_title(title: str) -> str:
+    cleaned = title.replace("_", " ")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().lower()
+    return cleaned
+
+
+_ZIM_DATE_SUFFIX_RE = re.compile(r"_(20\d{2}-\d{2}(?:-\d{2})?)$")
+
+
+def resolve_library_alias(library: str | None) -> str | None:
+    if not library:
+        return None
+    raw = library.strip().lower()
+    if raw in ("", "all", "*"):
+        return None
+    base = _ZIM_DATE_SUFFIX_RE.sub("", raw)
+    if base.startswith("wikipedia_en"):
+        return "wikipedia_en"
+    if base.startswith("archlinux"):
+        return "archlinux"
+    if base.startswith("developer.mozilla.org"):
+        return "developer.mozilla.org"
+    if base.startswith("zimgit-post-disaster"):
+        return "zimgit-post-disaster"
+    if base.startswith("libretexts.org_en_med"):
+        return "libretexts.org_en_med"
+    if base.startswith("medcoe.army.mil_en_borden"):
+        return "medcoe.army.mil_en_borden"
+    if base.startswith("3dprinting.stackexchange"):
+        return "3dprinting.stackexchange"
+    return _LIBRARY_ALIASES.get(base, _LIBRARY_ALIASES.get(raw, base))
+
+
+def _tokenize_fts_query(query: str) -> list[str]:
+    # Extract alphanumeric/underscore/apostrophe tokens safely for FTS5 MATCH.
+    tokens = re.findall(r"[0-9A-Za-z_']+", query)
+    return [t for t in tokens if t]
+
+
+def _build_fts_match(query: str, *, use_or: bool = False) -> str:
+    tokens = _tokenize_fts_query(query)
+    if not tokens:
+        return ""
+    joiner = " OR " if use_or else " "
+    parts: list[str] = []
+    for tok in tokens:
+        escaped = tok.replace('"', '""')
+        parts.append(f'"{escaped}"')
+    return joiner.join(parts)
+
+
+@dataclass(frozen=True)
+class DeltaDocument:
+    doc_id: str
+    source_id: str
+    library: str
+    title: str
+    normalized_title: str
+    path: str
+    url: str
+    content: str
+    summary: str
+    revid: str
+    sha256: str
+    updated_at: str
+    fetched_at: str
+    deleted: bool = False
+    deleted_at: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "doc_id": self.doc_id,
+            "source_id": self.source_id,
+            "library": self.library,
+            "title": self.title,
+            "path": self.path,
+            "url": self.url,
+            "summary": self.summary,
+            "content": self.content,
+            "revid": self.revid,
+            "sha256": self.sha256,
+            "updated_at": self.updated_at,
+            "fetched_at": self.fetched_at,
+            "deleted": self.deleted,
+            "deleted_at": self.deleted_at,
+            "source": "delta",
+            "origin": "delta",
+            "metadata": self.metadata,
+        }
+
+
+@dataclass(frozen=True)
+class DeltaSearchHit:
+    doc_id: str
+    title: str
+    path: str
+    library: str
+    snippet: str
+    score: float
+    updated_at: str
+    fetched_at: str
+    revid: str = ""
+    url: str = ""
+    source: str = "delta"
+
+    @property
+    def origin(self) -> str:
+        return self.source
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "doc_id": self.doc_id,
+            "title": self.title,
+            "path": self.path,
+            "library": self.library,
+            "snippet": self.snippet,
+            "score": self.score,
+            "source": self.source,
+            "origin": self.source,
+            "updated_at": self.updated_at,
+            "fetched_at": self.fetched_at,
+            "revid": self.revid,
+            "url": self.url,
+        }
+
+
+@dataclass(frozen=True)
+class SyncState:
+    source_id: str
+    item_key: str
+    doc_id: str
+    etag: str
+    last_modified: str
+    revid: str
+    sha256: str
+    mtime_ns: int | None
+    size_bytes: int | None
+    fetched_at: str
+
+
+class DeltaStore:
+    """SQLite FTS5 store backing the kiwix-delta overlay."""
+
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        resolved = Path(db_path or os.environ.get("KIWIX_DELTA_DB") or DEFAULT_DB_PATH).expanduser()
+        self.db_path = resolved
+        if str(resolved) != ":memory:":
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(resolved), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self.init_schema()
+
+    def init_schema(self) -> None:
+        with self._conn:
+            self._conn.executescript(_SCHEMA_SQL)
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> DeltaStore:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    @staticmethod
+    def _row_to_doc(row: sqlite3.Row) -> DeltaDocument:
+        try:
+            meta = json.loads(row["metadata_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except json.JSONDecodeError:
+            meta = {}
+        return DeltaDocument(
+            doc_id=row["doc_id"],
+            source_id=row["source_id"],
+            library=row["library"],
+            title=row["title"],
+            normalized_title=row["normalized_title"],
+            path=row["path"],
+            url=row["url"],
+            content=row["content"],
+            summary=row["summary"],
+            revid=row["revid"],
+            sha256=row["sha256"],
+            updated_at=row["updated_at"],
+            fetched_at=row["fetched_at"],
+            deleted=bool(row["deleted"]),
+            deleted_at=row["deleted_at"],
+            metadata=meta,
+        )
+
+    @staticmethod
+    def _row_to_sync_state(row: sqlite3.Row) -> SyncState:
+        return SyncState(
+            source_id=row["source_id"],
+            item_key=row["item_key"],
+            doc_id=row["doc_id"],
+            etag=row["etag"],
+            last_modified=row["last_modified"],
+            revid=row["revid"],
+            sha256=row["sha256"],
+            mtime_ns=row["mtime_ns"],
+            size_bytes=row["size_bytes"],
+            fetched_at=row["fetched_at"],
+        )
+
+    def get_sync_state(self, source_id: str, item_key: str) -> SyncState | None:
+        row = self._conn.execute(
+            "SELECT * FROM sync_state WHERE source_id = ? AND item_key = ?",
+            (source_id, item_key),
+        ).fetchone()
+        return self._row_to_sync_state(row) if row else None
+
+    def list_sync_state(self, source_id: str) -> dict[str, SyncState]:
+        rows = self._conn.execute(
+            "SELECT * FROM sync_state WHERE source_id = ?",
+            (source_id,),
+        ).fetchall()
+        return {r["item_key"]: self._row_to_sync_state(r) for r in rows}
+
+    def touch_sync_state(
+        self,
+        source_id: str,
+        item_key: str,
+        *,
+        doc_id: str = "",
+        etag: str | None = None,
+        last_modified: str | None = None,
+        revid: str | None = None,
+        sha256: str | None = None,
+        mtime_ns: int | None = None,
+        size_bytes: int | None = None,
+        fetched_at: str | None = None,
+    ) -> None:
+        """Update sync checkpoint metadata without rewriting document body or FTS5 index."""
+        now = fetched_at or utc_now_iso()
+        existing = self.get_sync_state(source_id, item_key)
+        with self._conn:
+            if existing is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO sync_state (
+                        source_id, item_key, doc_id, etag, last_modified,
+                        revid, sha256, mtime_ns, size_bytes, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        source_id,
+                        item_key,
+                        doc_id,
+                        etag or "",
+                        last_modified or "",
+                        revid or "",
+                        sha256 or "",
+                        mtime_ns,
+                        size_bytes,
+                        now,
+                    ),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE sync_state
+                    SET doc_id = ?, etag = ?, last_modified = ?, revid = ?,
+                        sha256 = ?, mtime_ns = ?, size_bytes = ?, fetched_at = ?
+                    WHERE source_id = ? AND item_key = ?
+                    """,
+                    (
+                        doc_id or existing.doc_id,
+                        existing.etag if etag is None else etag,
+                        existing.last_modified if last_modified is None else last_modified,
+                        existing.revid if revid is None else revid,
+                        existing.sha256 if sha256 is None else sha256,
+                        existing.mtime_ns if mtime_ns is None else mtime_ns,
+                        existing.size_bytes if size_bytes is None else size_bytes,
+                        now,
+                        source_id,
+                        item_key,
+                    ),
+                )
+
+    def upsert_document(
+        self,
+        *,
+        doc_id: str,
+        source_id: str,
+        library: str,
+        title: str,
+        path: str,
+        content: str,
+        summary: str = "",
+        url: str = "",
+        revid: str = "",
+        sha256: str | None = None,
+        updated_at: str | None = None,
+        fetched_at: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        item_key: str | None = None,
+        etag: str = "",
+        last_modified: str = "",
+        mtime_ns: int | None = None,
+        size_bytes: int | None = None,
+    ) -> tuple[bool, DeltaDocument]:
+        """Insert or update a document ONLY when its content/revision/metadata changed.
+
+        Returns `(changed, document)`. Unchanged active documents skip rewriting
+        both `documents` and `documents_fts`.
+        """
+        now = fetched_at or utc_now_iso()
+        upd = updated_at or now
+        digest = sha256 or sha256_text(content)
+        norm_title = normalize_lookup_title(title)
+        meta_dict = dict(metadata or {})
+        meta_json = json.dumps(meta_dict, ensure_ascii=False, sort_keys=True)
+        key = item_key or doc_id
+
+        existing = self.get(doc_id, include_deleted=True)
+        if (
+            existing is not None
+            and not existing.deleted
+            and existing.sha256 == digest
+            and existing.title == title
+            and existing.library == library
+            and existing.path == path
+            and existing.url == url
+            and existing.summary == summary
+            and (not revid or existing.revid == revid)
+        ):
+            # Content unchanged: refresh sync_state only if checkpoint fields differ.
+            state = self.get_sync_state(source_id, key)
+            if (
+                state is None
+                or state.etag != etag
+                or state.last_modified != last_modified
+                or state.revid != (revid or existing.revid)
+                or state.mtime_ns != mtime_ns
+                or state.size_bytes != size_bytes
+            ):
+                self.touch_sync_state(
+                    source_id,
+                    key,
+                    doc_id=doc_id,
+                    etag=etag,
+                    last_modified=last_modified,
+                    revid=revid or existing.revid,
+                    sha256=digest,
+                    mtime_ns=mtime_ns,
+                    size_bytes=size_bytes,
+                    fetched_at=now,
+                )
+            return False, existing
+
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO documents (
+                    doc_id, source_id, library, title, normalized_title,
+                    path, url, content, summary, revid, sha256,
+                    updated_at, fetched_at, deleted, deleted_at, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)
+                ON CONFLICT(doc_id) DO UPDATE SET
+                    source_id = excluded.source_id,
+                    library = excluded.library,
+                    title = excluded.title,
+                    normalized_title = excluded.normalized_title,
+                    path = excluded.path,
+                    url = excluded.url,
+                    content = excluded.content,
+                    summary = excluded.summary,
+                    revid = excluded.revid,
+                    sha256 = excluded.sha256,
+                    updated_at = excluded.updated_at,
+                    fetched_at = excluded.fetched_at,
+                    deleted = 0,
+                    deleted_at = NULL,
+                    metadata_json = excluded.metadata_json
+                """,
+                (
+                    doc_id,
+                    source_id,
+                    library,
+                    title,
+                    norm_title,
+                    path,
+                    url,
+                    content,
+                    summary,
+                    revid,
+                    digest,
+                    upd,
+                    now,
+                    meta_json,
+                ),
+            )
+            self._conn.execute("DELETE FROM documents_fts WHERE doc_id = ?", (doc_id,))
+            self._conn.execute(
+                """
+                INSERT INTO documents_fts (doc_id, library, title, summary, content)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (doc_id, library, title, summary, content),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO sync_state (
+                    source_id, item_key, doc_id, etag, last_modified,
+                    revid, sha256, mtime_ns, size_bytes, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_id, item_key) DO UPDATE SET
+                    doc_id = excluded.doc_id,
+                    etag = excluded.etag,
+                    last_modified = excluded.last_modified,
+                    revid = excluded.revid,
+                    sha256 = excluded.sha256,
+                    mtime_ns = excluded.mtime_ns,
+                    size_bytes = excluded.size_bytes,
+                    fetched_at = excluded.fetched_at
+                """,
+                (
+                    source_id,
+                    key,
+                    doc_id,
+                    etag,
+                    last_modified,
+                    revid,
+                    digest,
+                    mtime_ns,
+                    size_bytes,
+                    now,
+                ),
+            )
+
+        doc = self.get(doc_id, include_deleted=False)
+        assert doc is not None
+        return True, doc
+
+    def mark_deleted(
+        self,
+        doc_id: str,
+        *,
+        source_id: str | None = None,
+        item_key: str | None = None,
+        deleted_at: str | None = None,
+    ) -> bool:
+        """Record a deletion tombstone and evict the document from FTS5."""
+        ts = deleted_at or utc_now_iso()
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                UPDATE documents
+                SET deleted = 1, deleted_at = ?, fetched_at = ?
+                WHERE doc_id = ? AND deleted = 0
+                """,
+                (ts, ts, doc_id),
+            )
+            self._conn.execute("DELETE FROM documents_fts WHERE doc_id = ?", (doc_id,))
+            if source_id and item_key:
+                self._conn.execute(
+                    "DELETE FROM sync_state WHERE source_id = ? AND item_key = ?",
+                    (source_id, item_key),
+                )
+            else:
+                self._conn.execute("DELETE FROM sync_state WHERE doc_id = ?", (doc_id,))
+        return cur.rowcount > 0
+
+    def get(self, doc_id: str, *, include_deleted: bool = False) -> DeltaDocument | None:
+        sql = "SELECT * FROM documents WHERE doc_id = ?"
+        if not include_deleted:
+            sql += " AND deleted = 0"
+        row = self._conn.execute(sql, (doc_id,)).fetchone()
+        return self._row_to_doc(row) if row else None
+
+    def find_by_title_or_path(
+        self,
+        title_or_path: str,
+        library: str | None = None,
+    ) -> DeltaDocument | None:
+        """Look up an active delta document by doc_id, path, or normalized title."""
+        raw = title_or_path.strip()
+        if not raw:
+            return None
+
+        # 1) Exact doc_id or path match
+        row = self._conn.execute(
+            "SELECT * FROM documents WHERE (doc_id = ? OR path = ?) AND deleted = 0 LIMIT 1",
+            (raw, raw),
+        ).fetchone()
+        if row:
+            return self._row_to_doc(row)
+
+        # 2) Match normalized title (optionally filtered by library)
+        candidate_title = raw
+        inferred_lib = library
+        if raw.startswith("/content/"):
+            rest = raw[len("/content/") :].strip("/")
+            parts = rest.split("/", 1)
+            if not inferred_lib and len(parts) == 2:
+                inferred_lib = parts[0]
+            candidate_title = parts[1] if len(parts) == 2 else parts[0]
+            if candidate_title.startswith("A/"):
+                candidate_title = candidate_title[2:]
+        elif raw.startswith("/delta/"):
+            rest = raw[len("/delta/") :].strip("/")
+            parts = rest.split("/", 1)
+            if not inferred_lib and len(parts) == 2:
+                inferred_lib = parts[0]
+            candidate_title = parts[1] if len(parts) == 2 else parts[0]
+        norm = normalize_lookup_title(candidate_title)
+        lib_filter = resolve_library_alias(inferred_lib)
+
+        if lib_filter:
+            row = self._conn.execute(
+                """
+                SELECT * FROM documents
+                WHERE normalized_title = ? AND deleted = 0
+                  AND (LOWER(library) = ? OR LOWER(library) LIKE ?)
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (norm, lib_filter, f"%{lib_filter}%"),
+            ).fetchone()
+            return self._row_to_doc(row) if row else None
+
+        row = self._conn.execute(
+            """
+            SELECT * FROM documents
+            WHERE normalized_title = ? AND deleted = 0
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            (norm,),
+        ).fetchone()
+        return self._row_to_doc(row) if row else None
+
+    def search(
+        self,
+        query: str,
+        library: str | None = None,
+        limit: int = 8,
+    ) -> list[DeltaSearchHit]:
+        """Full-text BM25 search across active delta documents."""
+        q = query.strip()
+        if not q:
+            return []
+        limit = max(1, min(int(limit), 50))
+        lib_filter = resolve_library_alias(library)
+
+        match_expr = _build_fts_match(q, use_or=False)
+        if not match_expr:
+            return []
+
+        hits = self._run_fts_query(match_expr, lib_filter, limit)
+        if not hits and " " in match_expr:
+            # Soft fallback to OR if strict AND returned no hits
+            or_expr = _build_fts_match(q, use_or=True)
+            hits = self._run_fts_query(or_expr, lib_filter, limit)
+        return hits
+
+    def _run_fts_query(
+        self,
+        match_expr: str,
+        lib_filter: str | None,
+        limit: int,
+    ) -> list[DeltaSearchHit]:
+        params: list[Any] = [match_expr]
+        lib_clause = ""
+        if lib_filter:
+            lib_clause = "AND (LOWER(d.library) = ? OR LOWER(d.library) LIKE ?)"
+            params.extend([lib_filter, f"%{lib_filter}%"])
+        params.append(limit)
+
+        sql = f"""
+            SELECT
+                d.doc_id,
+                d.title,
+                d.path,
+                d.library,
+                d.summary,
+                d.updated_at,
+                d.fetched_at,
+                d.revid,
+                d.url,
+                bm25(documents_fts, 0.0, 0.0, 10.0, 3.0, 1.0) AS rank,
+                snippet(documents_fts, 4, '[', ']', '...', 24) AS content_snippet
+            FROM documents_fts
+            JOIN documents d ON d.doc_id = documents_fts.doc_id
+            WHERE documents_fts MATCH ?
+              AND d.deleted = 0
+              {lib_clause}
+            ORDER BY rank ASC, d.updated_at DESC
+            LIMIT ?
+        """
+        try:
+            rows = self._conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            return []
+
+        results: list[DeltaSearchHit] = []
+        for r in rows:
+            snippet = (r["content_snippet"] or r["summary"] or "").strip()
+            snippet = re.sub(r"\s+", " ", snippet)
+            results.append(
+                DeltaSearchHit(
+                    doc_id=r["doc_id"],
+                    title=r["title"],
+                    path=r["path"],
+                    library=r["library"],
+                    snippet=snippet,
+                    score=float(-r["rank"]),  # Higher is better
+                    updated_at=r["updated_at"],
+                    fetched_at=r["fetched_at"],
+                    revid=r["revid"],
+                    url=r["url"],
+                    source="delta",
+                )
+            )
+        return results
+
+    def prune(self, *, older_than_days: int = 30, vacuum: bool = False) -> dict[str, int]:
+        """Permanently purge tombstoned documents older than `older_than_days`."""
+        days = max(0, int(older_than_days))
+        with self._conn:
+            if days == 0:
+                cur = self._conn.execute("DELETE FROM documents WHERE deleted = 1")
+            else:
+                cutoff = (
+                    (datetime.now(timezone.utc) - timedelta(days=days))
+                    .replace(microsecond=0)
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+                cur = self._conn.execute(
+                    "DELETE FROM documents WHERE deleted = 1 AND COALESCE(deleted_at, fetched_at) <= ?",
+                    (cutoff,),
+                )
+            purged = cur.rowcount
+            self._conn.execute("INSERT INTO documents_fts(documents_fts) VALUES('optimize')")
+
+        if vacuum and str(self.db_path) != ":memory:":
+            self._conn.execute("VACUUM")
+        return {"purged_tombstones": purged}
+
+    def stats(self) -> dict[str, Any]:
+        active = self._conn.execute("SELECT COUNT(*) FROM documents WHERE deleted = 0").fetchone()[0]
+        tombstones = self._conn.execute("SELECT COUNT(*) FROM documents WHERE deleted = 1").fetchone()[0]
+        sync_entries = self._conn.execute("SELECT COUNT(*) FROM sync_state").fetchone()[0]
+        fts_rows = self._conn.execute("SELECT COUNT(*) FROM documents_fts").fetchone()[0]
+        latest = self._conn.execute("SELECT MAX(fetched_at) FROM documents").fetchone()[0] or ""
+
+        by_library = {
+            r["library"]: r["cnt"]
+            for r in self._conn.execute(
+                "SELECT library, COUNT(*) AS cnt FROM documents WHERE deleted = 0 GROUP BY library ORDER BY cnt DESC"
+            ).fetchall()
+        }
+        by_source = {
+            r["source_id"]: r["cnt"]
+            for r in self._conn.execute(
+                "SELECT source_id, COUNT(*) AS cnt FROM documents WHERE deleted = 0 GROUP BY source_id ORDER BY cnt DESC"
+            ).fetchall()
+        }
+
+        db_bytes = 0
+        if str(self.db_path) != ":memory:" and self.db_path.exists():
+            db_bytes = self.db_path.stat().st_size
+
+        return {
+            "db_path": str(self.db_path),
+            "db_bytes": db_bytes,
+            "active_documents": active,
+            "tombstones": tombstones,
+            "fts_indexed": fts_rows,
+            "sync_state_entries": sync_entries,
+            "latest_fetched_at": latest,
+            "by_library": by_library,
+            "by_source": by_source,
+        }
