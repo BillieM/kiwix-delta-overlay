@@ -632,6 +632,15 @@ class DeltaStore:
         return self._row_to_doc(row) if row else None
 
     @_serialized
+    def matches_local_document(self, doc_id: str, library: str, url: str, digest: str) -> bool:
+        """Check the sync checkpoint without loading the document body."""
+        return self._conn.execute(
+            """SELECT 1 FROM documents WHERE doc_id = ? AND deleted = 0
+               AND library = ? AND url = ? AND sha256 = ?""",
+            (doc_id, library, url, digest),
+        ).fetchone() is not None
+
+    @_serialized
     def find_by_title_or_path(
         self,
         title_or_path: str,

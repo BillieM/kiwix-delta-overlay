@@ -293,6 +293,8 @@ class WikipediaDeltaFetcher:
             )
             url = f"{self.api_base}?{params}"
             resp = self.transport(url, {"User-Agent": self.user_agent, "Accept": "application/json"}, self.timeout)
+            if resp.status == 429 or resp.status >= 500:
+                raise OSError(f"revision service HTTP {resp.status}")
             if resp.status != 200:
                 continue
             try:
@@ -345,8 +347,14 @@ class WikipediaDeltaFetcher:
         if check_revids:
             try:
                 rev_info = self._batch_check_revisions(cleaned_titles)
-            except Exception as exc:
+            except OSError as exc:
+                # Do not turn one transport outage into N more requests.
+                stats.errors += 1
                 stats.error_messages.append(f"revid batch check failed: {exc}")
+                stats.duration_ms = (time.perf_counter() - t0) * 1000.0
+                return stats
+            except (ValueError, TypeError, AttributeError, KeyError) as exc:
+                stats.error_messages.append(f"invalid revid batch response: {exc}")
 
         for req_title in cleaned_titles:
             stats.checked += 1
@@ -403,10 +411,20 @@ class WikipediaDeltaFetcher:
             except Exception as exc:
                 stats.errors += 1
                 stats.error_messages.append(f"{req_title}: {exc}")
+                if isinstance(exc, OSError):
+                    break
                 continue
 
+            if resp.status == 429 or resp.status >= 500:
+                stats.errors += 1
+                stats.error_messages.append(f"{req_title}: HTTP {resp.status}, retry sync later")
+                break
+
             if resp.status == 304:
-                # Unmodified on upstream -> zero body parse / zero document rewrite
+                if not state or not self.store.get(state.doc_id) or (remote_revid and remote_revid != state.revid):
+                    stats.errors += 1
+                    stats.error_messages.append(f"{req_title}: 304 without matching local revision")
+                    continue
                 stats.skipped += 1
                 continue
 
@@ -426,11 +444,18 @@ class WikipediaDeltaFetcher:
             parsed_title, body_text = extract_text_from_html(resp.text)
             final_title = resolved_title or parsed_title or req_title
             if not body_text:
-                body_text = resp.text.strip()
+                stats.errors += 1
+                stats.error_messages.append(f"{req_title}: empty article body")
+                continue
 
             etag = resp.header("ETag")
             last_modified = resp.header("Last-Modified")
-            effective_revid = remote_revid or _parse_etag_revid(etag)
+            body_revid = _parse_etag_revid(etag)
+            if remote_revid and body_revid and remote_revid != body_revid:
+                stats.errors += 1
+                stats.error_messages.append(f"{req_title}: revision and body disagree, retry sync later")
+                continue
+            effective_revid = remote_revid or body_revid
             summary = _extract_summary(body_text)
             doc_id = self._doc_id(final_title)
             updated_at = remote_ts or utc_now_iso()
@@ -617,26 +642,43 @@ class LocalDocsDeltaFetcher:
                 continue
 
             if st.st_size > self.max_file_bytes:
+                seen_keys.discard(item_key)
                 stats.skipped += 1
                 continue
 
             state = existing_states.get(item_key)
             doc_id = f"{source_id}:{item_key}"
 
+            url = fpath.as_uri()
+            current = state is not None and self.store.matches_local_document(
+                doc_id, self.library, url, state.sha256,
+            )
             # Stage 1 fast skip: (mtime_ns, size) match and active doc exists
             if (
                 state is not None
                 and state.mtime_ns == st.st_mtime_ns
                 and state.size_bytes == st.st_size
-                and self.store.get(doc_id) is not None
+                and current
             ):
                 stats.skipped += 1
                 continue
 
             try:
-                fd = os.open(fpath.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
-                with os.fdopen(fd, encoding="utf-8", errors="replace") as stream:
-                    content = stream.read()
+                fd = os.open(fpath.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+                with os.fdopen(fd, "rb") as stream:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        seen_keys.discard(item_key)
+                        continue
+                    data = stream.read(self.max_file_bytes + 1)
+                    if len(data) > self.max_file_bytes:
+                        seen_keys.discard(item_key)
+                        stats.skipped += 1
+                        continue
+                    after = os.fstat(fd)
+                    if (after.st_size, after.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+                        raise OSError("File changed while being indexed")
+                content = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
             except OSError as exc:
                 stats.errors += 1
                 stats.error_messages.append(f"{item_key}: {exc}")
@@ -648,7 +690,7 @@ class LocalDocsDeltaFetcher:
             if (
                 state is not None
                 and state.sha256 == digest
-                and self.store.get(doc_id) is not None
+                and current
             ):
                 self.store.touch_sync_state(
                     source_id,
@@ -679,7 +721,7 @@ class LocalDocsDeltaFetcher:
                 path=doc_path,
                 content=content,
                 summary=summary,
-                url=fpath.as_uri(),
+                url=url,
                 revid=digest[:12],
                 sha256=digest,
                 updated_at=updated_at,

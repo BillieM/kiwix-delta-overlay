@@ -65,3 +65,62 @@ class LocalTests(unittest.TestCase):
         stats = self.fetcher.sync_directory(self.root)
         self.assertEqual((stats.checked, stats.deleted, stats.errors), (7, 4, 0))
         self.assertEqual(self.store.stats()["active_documents"], 7)
+
+    def test_relabel_and_oversize_invalidation(self):
+        doc = self.root / "note.md"
+        doc.write_text("# Manual\r\nTelescope\r\n")
+        self.fetcher.sync_directory(self.root)
+        self.assertEqual(self.store.get("local:docs:note.md").content, "# Manual\nTelescope\n")
+        other = LocalDocsDeltaFetcher(self.store, library="new")
+        self.assertEqual(other.sync_directory(self.root).updated, 1)
+        self.assertFalse(self.store.search("Telescope", "local"))
+        self.assertEqual(self.store.search("Telescope", "new")[0].path, "/delta/new/note.md")
+        limited = LocalDocsDeltaFetcher(self.store, library="new", max_file_bytes=8)
+        self.assertEqual(limited.sync_directory(self.root).deleted, 1)
+        self.assertFalse(self.store.search("Telescope"))
+        self.assertEqual(other.sync_directory(self.root).updated, 1)
+
+    def test_interrupted_enumeration_keeps_index(self):
+        from unittest.mock import patch
+        doc = self.root / "note.md"
+        doc.write_text("# Manual\nTelescope")
+        self.fetcher.sync_directory(self.root)
+        with patch.object(self.fetcher, "_iter_files", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                self.fetcher.sync_directory(self.root)
+        self.assertEqual(self.store.search("Telescope")[0].title, "Manual")
+
+
+class SimulatedOutages(unittest.TestCase):
+    def setUp(self):
+        from kiwix_delta import HttpResponse, WikipediaDeltaFetcher
+        from unittest.mock import Mock
+        self.response = HttpResponse
+        self.transport = Mock()
+        self.store = DeltaStore(":memory:")
+        self.addCleanup(self.store.close)
+        self.fetch = WikipediaDeltaFetcher(self.store, transport=self.transport)
+        self.transport.return_value = HttpResponse(200, {"ETag": '"1/a"'}, b"<p>Original</p>")
+        self.assertEqual(self.fetch.sync_titles(["Test"], check_revids=False).updated, 1)
+        self.transport.reset_mock()
+
+    def test_abort_batch_then_retry_without_data_loss(self):
+        for check in [True, False]:
+            for failure in [TimeoutError(), self.response(429, {}, b""), self.response(503, {}, b"")]:
+                self.transport.reset_mock()
+                self.transport.side_effect = [failure]
+                result = self.fetch.sync_titles(["Test", "More", "Last"], check_revids=check)
+                self.assertEqual((result.errors, self.transport.call_count), (1, 1))
+                self.assertEqual(self.store.search("Original")[0].revid, "1")
+        self.transport.side_effect = [self.response(200, {"ETag": '"2/b"'}, b"<p>Changed</p>")]
+        self.assertEqual(self.fetch.sync_titles(["Test"], check_revids=False).updated, 1)
+        self.assertEqual(self.store.search("Changed")[0].revid, "2")
+
+    def test_inconsistent_revision_or_empty_body_retains_checkpoint(self):
+        batch = self.response(200, {}, b'{"query":{"pages":[{"title":"Test","revisions":[{"revid":2}]}]}}')
+        for body in [self.response(304, {}, b""), self.response(200, {}, b""),
+                     self.response(200, {"ETag": '"3/b"'}, b"<p>Different</p>")]:
+            self.transport.side_effect = [batch, body]
+            self.assertEqual(self.fetch.sync_titles(["Test"]).errors, 1)
+            self.assertEqual(self.store.get_sync_state("wikipedia_en", "Test").revid, "1")
+            self.assertEqual(self.store.search("Original")[0].revid, "1")
