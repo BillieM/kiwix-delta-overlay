@@ -164,3 +164,46 @@ class OfflineOverlay(unittest.IsolatedAsyncioTestCase):
         article = await self.overlay.get_kiwix_article("Test", max_chars=500)
         self.assertTrue(article["truncated"])
         self.assertLessEqual(len(article["content"]), 500)
+
+    async def test_duplicate_titles_do_not_hide_later_local_matches(self):
+        for key in range(55):
+            self.add(str(key).zfill(2), title="A")
+        self.add("zz", title="B")
+        for client in [self.overlay, OverlayClient(self.store)]:
+            self.assertEqual([h.title for h in await client.search_kiwix("telescope", limit=2)], ["A", "B"])
+        self.assertFalse(self.backend.mock_calls)
+
+    async def test_literal_local_paths_do_not_collapse(self):
+        self.add("a%20b.md", title="Alpha", library="notes")
+        self.add("a b.md", title="Beta", library="notes")
+        hits = await self.overlay.search_kiwix("telescope", limit=2)
+        self.assertEqual({h.path for h in hits}, {"/delta/notes/a%20b.md", "/delta/notes/a b.md"})
+        self.assertFalse(self.backend.mock_calls)
+
+    def test_custom_library_scope_and_dated_family(self):
+        self.add("x", library="private_notes")
+        self.add("y", library="wikipedia_enriched")
+        self.add("z", library="wikipedia_en_all_maxi_2026-08")
+        self.assertFalse(self.store.search("Scope", "notes"))
+        self.assertIsNone(self.store.find_by_title_or_path("/content/notes/Scope"))
+        self.assertIsNone(self.store.find_by_title_or_path("x", library="notes"))
+        self.assertEqual([h.doc_id for h in self.store.search("Scope", "wiki")], ["z"])
+
+    async def test_malformed_row_does_not_displace_good_results(self):
+        self.add("a")
+        self.add("b")
+        self.add("c")
+        with self.writer._conn as conn:
+            conn.execute("UPDATE documents SET title=x'80' WHERE doc_id='a'")
+            conn.execute("UPDATE documents SET content=x'80' WHERE doc_id='b'")
+        self.assertEqual((await self.overlay.search_wikipedia("Scope", limit=1))[0].doc_id, "c")
+        self.assertEqual((await self.overlay.get_wikipedia_article("Scope"))["doc_id"], "c")
+
+    def test_incomplete_schema_rejected_when_opening_reader(self):
+        broken = self.db.parent / "partial.db"
+        with sqlite3.connect(broken) as conn:
+            conn.execute("CREATE TABLE documents(doc_id, normalized_title)")
+            conn.execute("CREATE TABLE documents_fts(doc_id)")
+        conn.close()
+        with self.assertRaises(sqlite3.Error):
+            DeltaStore(broken, read_only=True)

@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from threading import RLock
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import unquote
 
 DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "kiwix-delta" / "delta.db"
@@ -120,21 +120,25 @@ def resolve_library_alias(library: str | None) -> str | None:
     if raw in ("", "all", "*"):
         return None
     base = _ZIM_DATE_SUFFIX_RE.sub("", raw)
-    if base.startswith("wikipedia_en"):
-        return "wikipedia_en"
-    if base.startswith("archlinux"):
-        return "archlinux"
-    if base.startswith("developer.mozilla.org"):
-        return "developer.mozilla.org"
-    if base.startswith("zimgit-post-disaster"):
-        return "zimgit-post-disaster"
-    if base.startswith("libretexts.org_en_med"):
-        return "libretexts.org_en_med"
-    if base.startswith("medcoe.army.mil_en_borden"):
-        return "medcoe.army.mil_en_borden"
-    if base.startswith("3dprinting.stackexchange"):
-        return "3dprinting.stackexchange"
+    for family in ("wikipedia_en", "archlinux", "developer.mozilla.org", "zimgit-post-disaster",
+                   "libretexts.org_en_med", "medcoe.army.mil_en_borden", "3dprinting.stackexchange"):
+        if base == family or base.startswith(family + "_"):
+            return family
     return _LIBRARY_ALIASES.get(base, _LIBRARY_ALIASES.get(raw, base))
+
+
+def _matches_library(stored: str, requested: str) -> bool:
+    if not isinstance(stored, str):
+        return False
+    return stored.casefold() == requested.casefold() or resolve_library_alias(stored) == resolve_library_alias(requested)
+
+
+# TEXT affinity still accepts BLOBs. Filter malformed rows before formatting
+# so they cannot displace a readable result or break JSON output.
+_DOC_FIELDS = ("doc_id", "source_id", "library", "title", "normalized_title", "path", "url",
+               "content", "summary", "revid", "sha256", "updated_at", "fetched_at")
+_VALID_DOC = " AND ".join(f"typeof(d.{name}) = 'text'" for name in _DOC_FIELDS)
+_VALID_DOC += " AND d.title != '' AND d.path != '' AND d.library != ''"
 
 
 def _tokenize_fts_query(query: str) -> list[str]:
@@ -270,11 +274,13 @@ class DeltaStore:
                 resolved.parent.mkdir(parents=True, exist_ok=True)
             self._conn = sqlite3.connect(str(resolved), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.create_function("matches_library", 2, _matches_library, deterministic=True)
         try:
             if read_only:
                 self._conn.execute("PRAGMA query_only=ON")
-                self._conn.execute("SELECT doc_id, normalized_title FROM documents LIMIT 0")
-                self._conn.execute("SELECT doc_id FROM documents_fts LIMIT 0")
+                self._conn.execute(f"SELECT {', '.join(_DOC_FIELDS)}, deleted, deleted_at, metadata_json "
+                                   "FROM documents LIMIT 0")
+                self._conn.execute("SELECT doc_id, library, title, summary, content FROM documents_fts LIMIT 0")
             else:
                 self._conn.execute("PRAGMA journal_mode=WAL")
                 self._conn.execute("PRAGMA synchronous=NORMAL")
@@ -636,53 +642,36 @@ class DeltaStore:
         if not raw:
             return None
 
-        # 1) Exact doc_id or path match
+        candidate_title = raw
+        if raw.startswith("/content/"):
+            parts = raw[len("/content/"):].split("/", 1)
+            if len(parts) != 2 or not all(parts):
+                return None
+            library = parts[0]
+            candidate_title = unquote(parts[1]).removeprefix("A/")
+
+        clause = ""
+        params = []
+        if resolve_library_alias(library):
+            clause = "AND matches_library(d.library, ?)"
+            params.append(library.strip())
+
         row = self._conn.execute(
-            """SELECT * FROM documents WHERE (doc_id = ? OR path = ?) AND deleted = 0
-               ORDER BY (doc_id = ?) DESC, updated_at DESC, doc_id LIMIT 1""",
-            (raw, raw, raw),
+            f"""SELECT * FROM documents d WHERE (doc_id = ? OR path = ?) AND deleted = 0
+                {clause} AND {_VALID_DOC}
+                ORDER BY (doc_id = ?) DESC, updated_at DESC, doc_id LIMIT 1""",
+            (raw, raw, *params, raw),
         ).fetchone()
         if row:
             return self._row_to_doc(row)
-
-        # 2) Match normalized title (optionally filtered by library)
-        candidate_title = raw
-        inferred_lib = library
-        if raw.startswith("/content/"):
-            rest = raw[len("/content/") :].strip("/")
-            parts = rest.split("/", 1)
-            if not inferred_lib and len(parts) == 2:
-                inferred_lib = parts[0]
-            candidate_title = unquote(parts[1]) if len(parts) == 2 else parts[0]
-            if candidate_title.startswith("A/"):
-                candidate_title = candidate_title[2:]
-        elif raw.startswith("/delta/"):
-            # A removed local path must not silently resolve to a different title.
+        if raw.startswith("/delta/"):
             return None
-        norm = normalize_lookup_title(candidate_title)
-        lib_filter = resolve_library_alias(inferred_lib)
-
-        if lib_filter:
-            row = self._conn.execute(
-                """
-                SELECT * FROM documents
-                WHERE normalized_title = ? AND deleted = 0
-                  AND (instr(LOWER(library), ?) > 0 OR LOWER(library) = ?)
-                ORDER BY updated_at DESC, doc_id
-                LIMIT 1
-                """,
-                (norm, lib_filter, (inferred_lib or "").strip().lower()),
-            ).fetchone()
-            return self._row_to_doc(row) if row else None
 
         row = self._conn.execute(
-            """
-            SELECT * FROM documents
-            WHERE normalized_title = ? AND deleted = 0
-            ORDER BY updated_at DESC, doc_id
-            LIMIT 1
-            """,
-            (norm,),
+            f"""SELECT * FROM documents d WHERE normalized_title = ? AND deleted = 0
+                {clause} AND {_VALID_DOC}
+                ORDER BY updated_at DESC, doc_id LIMIT 1""",
+            (normalize_lookup_title(candidate_title), *params),
         ).fetchone()
         return self._row_to_doc(row) if row else None
 
@@ -692,24 +681,24 @@ class DeltaStore:
         query: str,
         library: str | None = None,
         limit: int = 8,
+        *,
+        accept: Callable[[DeltaSearchHit], bool] | None = None,
     ) -> list[DeltaSearchHit]:
         """Full-text BM25 search across active delta documents."""
         q = query.strip()
         if not q:
             return []
         limit = max(1, min(int(limit), 50))
-        lib_filter = resolve_library_alias(library)
-
         match_expr = _build_fts_match(q, use_or=False)
         if not match_expr:
             return []
 
-        requested = (library or "").strip().lower()
-        hits = self._run_fts_query(match_expr, lib_filter, limit, requested)
+        requested = library.strip() if resolve_library_alias(library) else None
+        hits = self._run_fts_query(match_expr, requested, limit, accept)
         if not hits and " " in match_expr:
             # Soft fallback to OR if strict AND returned no hits
             or_expr = _build_fts_match(q, use_or=True)
-            hits = self._run_fts_query(or_expr, lib_filter, limit, requested)
+            hits = self._run_fts_query(or_expr, requested, limit, accept)
         return hits
 
     def _run_fts_query(
@@ -717,14 +706,13 @@ class DeltaStore:
         match_expr: str,
         lib_filter: str | None,
         limit: int,
-        requested: str,
+        accept: Callable[[DeltaSearchHit], bool] | None,
     ) -> list[DeltaSearchHit]:
         params: list[Any] = [match_expr]
         lib_clause = ""
         if lib_filter:
-            lib_clause = "AND (instr(LOWER(d.library), ?) > 0 OR LOWER(d.library) = ?)"
-            params.extend([lib_filter, requested])
-        params.append(limit)
+            lib_clause = "AND matches_library(d.library, ?)"
+            params.append(lib_filter)
 
         sql = f"""
             SELECT
@@ -737,6 +725,7 @@ class DeltaStore:
                 d.fetched_at,
                 d.revid,
                 d.url,
+                ({_VALID_DOC}) AS valid,
                 bm25(documents_fts, 0.0, 0.0, 10.0, 3.0, 1.0) AS rank,
                 snippet(documents_fts, 4, '[', ']', '...', 24) AS content_snippet
             FROM documents_fts
@@ -745,29 +734,42 @@ class DeltaStore:
               AND d.deleted = 0
               {lib_clause}
             ORDER BY rank ASC, d.updated_at DESC, d.doc_id
-            LIMIT ?
+            LIMIT ? OFFSET ?
         """
-        rows = self._conn.execute(sql, params).fetchall()
-
+        # Project validation after SQLite's top-N selection. Only malformed
+        # rows or duplicates require a second pass over lower-ranked candidates.
         results: list[DeltaSearchHit] = []
-        for r in rows:
+
+        def candidates():
+            count = 0
+            for row in self._conn.execute(sql, (*params, limit, 0)):
+                count += 1
+                yield row
+            if count == limit:
+                yield from self._conn.execute(sql, (*params, -1, count))
+
+        for r in candidates():
+            if not r["valid"] or not isinstance(r["content_snippet"], (str, type(None))):
+                continue
             snippet = (r["content_snippet"] or r["summary"] or "").strip()
             snippet = re.sub(r"\s+", " ", snippet)
-            results.append(
-                DeltaSearchHit(
-                    doc_id=r["doc_id"],
-                    title=r["title"],
-                    path=r["path"],
-                    library=r["library"],
-                    snippet=snippet,
-                    score=float(-r["rank"]),  # Higher is better
-                    updated_at=r["updated_at"],
-                    fetched_at=r["fetched_at"],
-                    revid=r["revid"],
-                    url=r["url"],
-                    source="delta",
-                )
+            hit = DeltaSearchHit(
+                doc_id=r["doc_id"],
+                title=r["title"],
+                path=r["path"],
+                library=r["library"],
+                snippet=snippet,
+                score=float(-r["rank"]),  # Higher is better
+                updated_at=r["updated_at"],
+                fetched_at=r["fetched_at"],
+                revid=r["revid"],
+                url=r["url"],
+                source="delta",
             )
+            if accept is None or accept(hit):
+                results.append(hit)
+                if len(results) == limit:
+                    break
         return results
 
     @_serialized

@@ -33,7 +33,7 @@ def normalize_path(path: str) -> str:
         leaf = raw
     if leaf.startswith("A/"):
         leaf = leaf[2:]
-    return normalize_title(unquote(leaf))
+    return normalize_title(unquote(leaf) if raw.startswith("/content/") else leaf)
 
 
 def canonical_library(library: str) -> str:
@@ -41,23 +41,7 @@ def canonical_library(library: str) -> str:
     low = (library or "").strip().lower()
     if not low:
         return ""
-    low = _ZIM_DATE_RE.sub("", low)
-    if low.startswith("wikipedia_en"):
-        return "wikipedia_en"
-    if low.startswith("archlinux"):
-        return "archlinux"
-    if low.startswith("developer.mozilla.org"):
-        return "developer.mozilla.org"
-    if low.startswith("zimgit-post-disaster"):
-        return "zimgit-post-disaster"
-    if low.startswith("libretexts.org_en_med"):
-        return "libretexts.org_en_med"
-    if low.startswith("medcoe.army.mil_en_borden"):
-        return "medcoe.army.mil_en_borden"
-    if low.startswith("3dprinting.stackexchange"):
-        return "3dprinting.stackexchange"
-    aliased = resolve_library_alias(low)
-    return aliased or low
+    return resolve_library_alias(low) or low
 
 
 def infer_zim_date(library: str) -> str:
@@ -182,6 +166,26 @@ def format_delta_article(
     }
 
 
+class _Distinct:
+    def __init__(self):
+        self.titles = set()
+        self.paths = set()
+
+    def accept(self, hit: DeltaSearchHit) -> bool:
+        return self.add(hit.library, hit.title, hit.path)
+
+    def add(self, library: str, title: str, path: str) -> bool:
+        family = canonical_library(library)
+        tkey = (family, normalize_title(title))
+        pkey = (family, normalize_path(path))
+        if tkey in self.titles or (pkey[1] and pkey in self.paths):
+            return False
+        self.titles.add(tkey)
+        if pkey[1]:
+            self.paths.add(pkey)
+        return True
+
+
 def merge_search_results(
     delta_hits: Iterable[DeltaSearchHit],
     zim_hits: Iterable[Any],
@@ -191,18 +195,10 @@ def merge_search_results(
     """Merge delta hits ahead of static ZIM hits with title/path deduplication."""
     limit = max(1, min(int(limit), 50))
     merged: list[OverlaySearchHit] = []
-    seen_title_keys: set[tuple[str, str]] = set()
-    seen_path_keys: set[tuple[str, str]] = set()
-
+    distinct = _Distinct()
     for hit in delta_hits:
-        lib_family = canonical_library(hit.library)
-        tkey = (lib_family, normalize_title(hit.title))
-        pkey = (lib_family, normalize_path(hit.path))
-        if tkey in seen_title_keys or (pkey[1] and pkey in seen_path_keys):
+        if not distinct.accept(hit):
             continue
-        seen_title_keys.add(tkey)
-        if pkey[1]:
-            seen_path_keys.add(pkey)
         merged.append(
             OverlaySearchHit(
                 title=hit.title,
@@ -229,15 +225,8 @@ def merge_search_results(
         title_s = str(title or "")
         path_s = str(path or "")
         lib_s = str(library or "")
-        lib_family = canonical_library(lib_s)
-        tkey = (lib_family, normalize_title(title_s))
-        pkey = (lib_family, normalize_path(path_s))
-
-        if tkey in seen_title_keys or (pkey[1] and pkey in seen_path_keys):
+        if not title_s or not path_s or not distinct.add(lib_s, title_s, path_s):
             continue
-        seen_title_keys.add(tkey)
-        if pkey[1]:
-            seen_path_keys.add(pkey)
         merged.append(
             OverlaySearchHit(
                 title=title_s,
@@ -278,7 +267,7 @@ class OverlayClient:
             return []
         limit = max(1, min(int(limit), 50))
         try:
-            delta_hits = self.store.search(query=query, library=library, limit=limit)
+            delta_hits = self.store.search(query=query, library=library, limit=limit, accept=_Distinct().accept)
         except sqlite3.Error:
             if self.kiwix_client is None:
                 raise
