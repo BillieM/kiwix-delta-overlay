@@ -9,7 +9,9 @@ import re
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from pathlib import Path
+from threading import RLock
 from typing import Any
 from urllib.parse import unquote
 
@@ -242,12 +244,22 @@ class SyncState:
     fetched_at: str
 
 
+def _serialized(method):
+    """One operation per shared connection, including nested checkpoint reads."""
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return run
+
+
 class DeltaStore:
     """SQLite FTS5 store backing the kiwix-delta overlay."""
 
     def __init__(self, db_path: str | Path | None = None, *, read_only: bool = False) -> None:
         resolved = Path(db_path or os.environ.get("KIWIX_DELTA_DB") or DEFAULT_DB_PATH).expanduser()
         self.db_path = resolved
+        self._lock = RLock()
         if read_only:
             # URI quoting matters for literal '?' and '#' in filenames. Keep WAL
             # visibility for concurrent syncs, so do not assume an immutable DB.
@@ -273,10 +285,12 @@ class DeltaStore:
             self._conn.close()
             raise
 
+    @_serialized
     def init_schema(self) -> None:
         with self._conn:
             self._conn.executescript(_SCHEMA_SQL)
 
+    @_serialized
     def close(self) -> None:
         self._conn.close()
 
@@ -328,6 +342,7 @@ class DeltaStore:
             fetched_at=row["fetched_at"],
         )
 
+    @_serialized
     def get_sync_state(self, source_id: str, item_key: str) -> SyncState | None:
         row = self._conn.execute(
             "SELECT * FROM sync_state WHERE source_id = ? AND item_key = ?",
@@ -335,6 +350,7 @@ class DeltaStore:
         ).fetchone()
         return self._row_to_sync_state(row) if row else None
 
+    @_serialized
     def list_sync_state(self, source_id: str) -> dict[str, SyncState]:
         rows = self._conn.execute(
             "SELECT * FROM sync_state WHERE source_id = ?",
@@ -342,6 +358,7 @@ class DeltaStore:
         ).fetchall()
         return {r["item_key"]: self._row_to_sync_state(r) for r in rows}
 
+    @_serialized
     def touch_sync_state(
         self,
         source_id: str,
@@ -403,6 +420,7 @@ class DeltaStore:
                     ),
                 )
 
+    @_serialized
     def upsert_document(
         self,
         *,
@@ -477,6 +495,14 @@ class DeltaStore:
             return False, existing
 
         with self._conn:
+            # doc_id is UNINDEXED in FTS5. Deleting it on every first insert
+            # scans the entire index. Recheck the indexed key under the write
+            # lock in case another connection won the insert race.
+            if not self._conn.in_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
+            replacing = existing is not None or self._conn.execute(
+                "SELECT 1 FROM documents WHERE doc_id = ?", (doc_id,)
+            ).fetchone() is not None
             self._conn.execute(
                 """
                 INSERT INTO documents (
@@ -518,7 +544,8 @@ class DeltaStore:
                     meta_json,
                 ),
             )
-            self._conn.execute("DELETE FROM documents_fts WHERE doc_id = ?", (doc_id,))
+            if replacing:
+                self._conn.execute("DELETE FROM documents_fts WHERE doc_id = ?", (doc_id,))
             self._conn.execute(
                 """
                 INSERT INTO documents_fts (doc_id, library, title, summary, content)
@@ -560,6 +587,7 @@ class DeltaStore:
         assert doc is not None
         return True, doc
 
+    @_serialized
     def mark_deleted(
         self,
         doc_id: str,
@@ -589,6 +617,7 @@ class DeltaStore:
                 self._conn.execute("DELETE FROM sync_state WHERE doc_id = ?", (doc_id,))
         return cur.rowcount > 0
 
+    @_serialized
     def get(self, doc_id: str, *, include_deleted: bool = False) -> DeltaDocument | None:
         sql = "SELECT * FROM documents WHERE doc_id = ?"
         if not include_deleted:
@@ -596,6 +625,7 @@ class DeltaStore:
         row = self._conn.execute(sql, (doc_id,)).fetchone()
         return self._row_to_doc(row) if row else None
 
+    @_serialized
     def find_by_title_or_path(
         self,
         title_or_path: str,
@@ -656,6 +686,7 @@ class DeltaStore:
         ).fetchone()
         return self._row_to_doc(row) if row else None
 
+    @_serialized
     def search(
         self,
         query: str,
@@ -739,6 +770,7 @@ class DeltaStore:
             )
         return results
 
+    @_serialized
     def prune(self, *, older_than_days: int = 30, vacuum: bool = False) -> dict[str, int]:
         """Permanently purge tombstoned documents older than `older_than_days`."""
         days = max(0, int(older_than_days))
@@ -763,6 +795,7 @@ class DeltaStore:
             self._conn.execute("VACUUM")
         return {"purged_tombstones": purged}
 
+    @_serialized
     def stats(self) -> dict[str, Any]:
         active = self._conn.execute("SELECT COUNT(*) FROM documents WHERE deleted = 0").fetchone()[0]
         tombstones = self._conn.execute("SELECT COUNT(*) FROM documents WHERE deleted = 1").fetchone()[0]

@@ -114,3 +114,53 @@ class OfflineOverlay(unittest.IsolatedAsyncioTestCase):
         self.writer._conn.execute("DROP TABLE documents")
         self.backend.get_kiwix_article.return_value = dict(title="Moon", library="wiki_2025-04")
         self.assertEqual((await self.overlay.get_kiwix_article("Moon"))["fetched_at"], "2025-04")
+
+    def test_inserts_do_not_scan_fts_and_updates_replace(self):
+        log = []
+        self.writer._conn.set_trace_callback(log.append)
+        self.add("x")
+        self.assertFalse(any("DELETE FROM documents_fts WHERE" in sql for sql in log))
+        self.add("x", title="Changed")
+        self.assertEqual(self.store.stats()["fts_indexed"], 1)
+        self.assertFalse(self.store.search("Scope"))
+        self.assertEqual(self.store.search("Changed")[0].doc_id, "x")
+
+    def test_failed_fts_write_rolls_back_document_and_checkpoint(self):
+        self.add("x")
+        self.writer._conn.execute("""CREATE TEMP TRIGGER fail_checkpoint BEFORE UPDATE ON sync_state
+                                     BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.add("x", title="Changed")
+        self.assertEqual(self.store.get("x").title, "Scope")
+        self.assertEqual(self.store.search("Scope")[0].title, "Scope")
+        self.assertFalse(self.store.search("Changed"))
+
+    def test_concurrent_upserts(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda i: self.add(str(i % 128), title=f"Scope {i}"), range(512)))
+        self.assertEqual(self.store.stats()["active_documents"], 128)
+        self.assertEqual(self.store.stats()["fts_indexed"], 128)
+        for row in self.store.search("Scope", limit=50):
+            self.assertEqual(row.title, self.store.get(row.doc_id).title)
+
+    def test_separate_writers_same_id(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+        def write(name):
+            with DeltaStore(self.db) as writer:
+                barrier.wait(timeout=2)
+                writer.upsert_document(doc_id="a", source_id="s", library="local", title=name,
+                                       path="/delta/local/a", content="orbit")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(write, ["One", "Two"]))
+        self.assertEqual(self.store.stats()["fts_indexed"], 1)
+        self.assertEqual(self.store.search("orbit")[0].title, self.store.get("a").title)
+
+    async def test_strict_delta_budget(self):
+        self.writer.upsert_document(doc_id="a", source_id="s", library="local", title="Test",
+                                    path="/delta/local/a", content="## Section\n" + "x" * 900)
+        article = await self.overlay.get_kiwix_article("Test", max_chars=500)
+        self.assertTrue(article["truncated"])
+        self.assertLessEqual(len(article["content"]), 500)

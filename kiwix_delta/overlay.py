@@ -158,12 +158,12 @@ def format_delta_article(
     truncated = False
     if len(body) > max_chars:
         truncated = True
-        cut = body[:max_chars].rsplit("\n", 1)[0]
-        if len(cut) < max_chars * 0.7:
-            cut = body[:max_chars]
-        body = cut.rstrip() + "\n\n...[truncated]"
-        if sections:
-            body += "\nAvailable sections: " + ", ".join(sections[:30])
+        suffix = "\n\n...[truncated]"
+        budget = max_chars - len(suffix)
+        cut = body[:budget].rsplit("\n", 1)[0]
+        if len(cut) < budget * 0.7:
+            cut = body[:budget]
+        body = cut.rstrip() + suffix
 
     return {
         "title": doc.title,
