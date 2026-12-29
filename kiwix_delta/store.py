@@ -728,41 +728,46 @@ class DeltaStore:
             lib_clause = "AND matches_library(d.library, ?)"
             params.append(lib_filter)
 
+        # FTS5 snippet() can be expensive for long, repetitive documents.
+        # Rank lightweight IDs first. Reapply MATCH by rowid to give snippet
+        # the same match context only for the selected page.
         sql = f"""
-            SELECT
-                d.doc_id,
-                d.title,
-                d.path,
-                d.library,
-                d.summary,
-                d.updated_at,
-                d.fetched_at,
-                d.revid,
-                d.url,
-                ({_VALID_DOC} AND d.title = documents_fts.title
-                 AND d.library = documents_fts.library AND d.summary = documents_fts.summary
-                 AND d.content = documents_fts.content) AS valid,
-                bm25(documents_fts, 0.0, 0.0, 10.0, 3.0, 1.0) AS rank,
-                snippet(documents_fts, 4, '[', ']', '...', 24) AS content_snippet
-            FROM documents_fts
-            JOIN documents d ON d.doc_id = documents_fts.doc_id
+            WITH winners AS (
+                SELECT documents_fts.rowid AS rid, d.doc_id,
+                       bm25(documents_fts, 0.0, 0.0, 10.0, 3.0, 1.0) AS score
+                FROM documents_fts
+                JOIN documents d ON d.doc_id = documents_fts.doc_id
+                WHERE documents_fts MATCH ? AND d.deleted = 0 {lib_clause}
+                ORDER BY score, d.updated_at DESC, d.doc_id, rid
+                LIMIT ? OFFSET ?
+            )
+            SELECT d.doc_id, d.title, d.path, d.library, d.summary, d.updated_at,
+                   d.fetched_at, d.revid, d.url, w.score AS rank,
+                   ({_VALID_DOC} AND d.title = documents_fts.title
+                    AND d.library = documents_fts.library AND d.summary = documents_fts.summary
+                    AND d.content = documents_fts.content) AS valid,
+                   snippet(documents_fts, 4, '[', ']', '...', 24) AS content_snippet
+            FROM winners w
+            JOIN documents d ON d.doc_id = w.doc_id
+            JOIN documents_fts ON documents_fts.rowid = w.rid
             WHERE documents_fts MATCH ?
-              AND d.deleted = 0
-              {lib_clause}
-            ORDER BY rank ASC, d.updated_at DESC, d.doc_id
-            LIMIT ? OFFSET ?
+            ORDER BY w.score, d.updated_at DESC, d.doc_id, w.rid
         """
-        # Project validation after SQLite's top-N selection. Only malformed
-        # rows or duplicates require a second pass over lower-ranked candidates.
         results: list[DeltaSearchHit] = []
 
         def candidates():
-            count = 0
-            for row in self._conn.execute(sql, (*params, limit, 0)):
-                count += 1
-                yield row
-            if count == limit:
-                yield from self._conn.execute(sql, (*params, -1, count))
+            # Duplicates and unreadable rows need more candidates. Grow pages
+            # gradually instead of generating snippets for every remaining hit.
+            offset, size = 0, limit
+            while True:
+                count = 0
+                for row in self._conn.execute(sql, (*params, size, offset, match_expr)):
+                    count += 1
+                    yield row
+                if count < size:
+                    return
+                offset += size
+                size *= 2
 
         for r in candidates():
             if not r["valid"] or not isinstance(r["content_snippet"], (str, type(None))):

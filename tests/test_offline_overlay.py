@@ -257,3 +257,34 @@ class OfflineOverlay(unittest.IsolatedAsyncioTestCase):
                                     title="Scope", path="/delta/wikipedia_en/lost", content="planet")
         self.assertFalse(self.store.search("telescope"))
         self.assertEqual(self.store.search("planet")[0].title, "Scope")
+
+    def test_ranking_and_snippets_match_direct_fts_with_filters(self):
+        import random
+        import re
+        rng = random.Random(2048)
+        words = ["guide", "orbit", "planet", "moon", "lunar", "nebula", "星図"]
+        for i in range(64):
+            self.writer.upsert_document(
+                doc_id=str(i), source_id="demo", library=["wiki", "manual"][i % 2],
+                title=f"Star {i % 8}", path=f"/delta/guide/{i}", summary="comet",
+                content=" ".join(rng.choices(words, k=rng.randint(6, 120))),
+                updated_at=f"2026-01-0{i % 9 + 1}", fetched_at="2026-01-01",
+            )
+        self.writer.mark_deleted("3")
+        for query in ("orbit", "planet guide", "星図", "comet", "star"):
+            match = " ".join(f'"{w}"' for w in query.split())
+            for lib in ("wiki", "manual"):
+                reference = self.store._conn.execute("""
+                    SELECT d.doc_id, bm25(documents_fts, 0, 0, 10, 3, 1) AS score,
+                           snippet(documents_fts, 4, '[', ']', '...', 24) AS excerpt
+                    FROM documents_fts JOIN documents d ON d.doc_id = documents_fts.doc_id
+                    WHERE documents_fts MATCH ? AND d.deleted = 0 AND d.library = ?
+                    ORDER BY score, d.updated_at DESC, d.doc_id
+                """, (match, lib)).fetchall()
+                for limit in (1, 8, 25):
+                    with self.subTest(query=query, library=lib, limit=limit):
+                        hits = self.store.search(query, library=lib, limit=limit)
+                        self.assertEqual(
+                            [(h.doc_id, h.score, h.snippet) for h in hits],
+                            [(r[0], -r[1], re.sub(r"\s+", " ", r[2].strip())) for r in reference[:limit]],
+                        )
