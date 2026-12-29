@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import re
 import sqlite3
+from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any, Iterable, Protocol, Sequence
+from typing import Any, Callable, ContextManager, Iterable, Protocol, Sequence
 from urllib.parse import unquote
 
 from .store import DeltaDocument, DeltaSearchHit, DeltaStore, resolve_library_alias
@@ -253,10 +254,12 @@ class OverlayClient:
         kiwix_client: KiwixBackendProtocol | None = None,
         *,
         backfill_timeout: float | None = None,
+        backfill_context: Callable[[float], ContextManager] = nullcontext,
     ) -> None:
         self.store = store
         self.kiwix_client = kiwix_client
         self.backfill_timeout = backfill_timeout
+        self.backfill_context = backfill_context
 
     async def search_kiwix(
         self, query: str, library: str = "all", limit: int = 8,
@@ -289,7 +292,9 @@ class OverlayClient:
                     query=query, library="wikipedia" if wiki else library, limit=limit,
                 )
             if delta_hits and self.backfill_timeout is not None:
-                zim_hits = await asyncio.wait_for(pending, timeout=self.backfill_timeout)
+                # Let a backend divide the budget between discovery and search.
+                with self.backfill_context(self.backfill_timeout):
+                    zim_hits = await asyncio.wait_for(pending, timeout=self.backfill_timeout)
             else:
                 zim_hits = await pending
         except Exception:

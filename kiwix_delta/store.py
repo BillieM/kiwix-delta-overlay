@@ -739,7 +739,9 @@ class DeltaStore:
                 d.fetched_at,
                 d.revid,
                 d.url,
-                ({_VALID_DOC}) AS valid,
+                ({_VALID_DOC} AND d.title = documents_fts.title
+                 AND d.library = documents_fts.library AND d.summary = documents_fts.summary
+                 AND d.content = documents_fts.content) AS valid,
                 bm25(documents_fts, 0.0, 0.0, 10.0, 3.0, 1.0) AS rank,
                 snippet(documents_fts, 4, '[', ']', '...', 24) AS content_snippet
             FROM documents_fts

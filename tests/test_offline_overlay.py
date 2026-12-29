@@ -248,3 +248,12 @@ class OfflineOverlay(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.store.search("Scope", alias)[0].doc_id, str(i))
             self.assertEqual(self.store.find_by_title_or_path("Scope", alias).doc_id, str(i))
         self.assertFalse(self.store.search("Scope", "wikipedia_en"))
+
+    def test_orphan_fts_snippet_cannot_impersonate_reinserted_document(self):
+        self.add("lost")
+        with self.writer._conn as conn:
+            conn.execute("DELETE FROM documents WHERE doc_id='lost'")
+        self.writer.upsert_document(doc_id="lost", source_id="sample", library="wikipedia_en",
+                                    title="Scope", path="/delta/wikipedia_en/lost", content="planet")
+        self.assertFalse(self.store.search("telescope"))
+        self.assertEqual(self.store.search("planet")[0].title, "Scope")
