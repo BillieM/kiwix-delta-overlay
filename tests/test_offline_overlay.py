@@ -207,3 +207,33 @@ class OfflineOverlay(unittest.IsolatedAsyncioTestCase):
         conn.close()
         with self.assertRaises(sqlite3.Error):
             DeltaStore(broken, read_only=True)
+
+    async def test_partial_page_deadline_drains_slow_backend(self):
+        self.add("a")
+        cancelled = asyncio.Event()
+
+        async def slow(**kwargs):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        self.backend.search_kiwix.side_effect = slow
+        bounded = OverlayClient(self.store, self.backend, backfill_timeout=.02)
+        hits = await asyncio.wait_for(bounded.search_kiwix("Scope"), 1)
+        self.assertEqual(hits[0].title, "Scope")
+        self.assertTrue(cancelled.is_set())
+
+    async def test_no_local_hit_preserves_normal_backend_budget(self):
+        async def slow(**kwargs):
+            await asyncio.sleep(.02)
+            return [dict(title="Moon", path="/content/wiki/Moon", library="wiki")]
+        self.backend.search_kiwix.side_effect = slow
+        bounded = OverlayClient(self.store, self.backend, backfill_timeout=.001)
+        self.assertEqual((await bounded.search_kiwix("moon"))[0].origin, "zim")
+
+    def test_library_counts_track_writer(self):
+        self.add("b", library="z")
+        self.add("a", library="a")
+        self.assertEqual(list(self.store.list_libraries().items()), [("a", 1), ("z", 1)])
+        self.writer.mark_deleted("a")
+        self.assertEqual(self.store.list_libraries(), {"z": 1})

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -250,9 +251,12 @@ class OverlayClient:
         self,
         store: DeltaStore,
         kiwix_client: KiwixBackendProtocol | None = None,
+        *,
+        backfill_timeout: float | None = None,
     ) -> None:
         self.store = store
         self.kiwix_client = kiwix_client
+        self.backfill_timeout = backfill_timeout
 
     async def search_kiwix(
         self, query: str, library: str = "all", limit: int = 8,
@@ -273,22 +277,21 @@ class OverlayClient:
                 raise
             delta_hits = []
 
-        # Count unique results, not raw FTS rows. A duplicate still needs backfill.
-        if self.kiwix_client is None or len(delta_hits) >= limit:
-            local = merge_search_results(delta_hits, (), limit=limit)
-            if self.kiwix_client is None or len(local) == limit:
-                return local
+        if self.kiwix_client is None or len(delta_hits) == limit:
+            return merge_search_results(delta_hits, (), limit=limit)
 
         try:
             search_wiki = getattr(self.kiwix_client, "search_wikipedia", None)
             if wiki and callable(search_wiki):
-                zim_hits = await search_wiki(query=query, limit=limit)
+                pending = search_wiki(query=query, limit=limit)
             else:
-                zim_hits = await self.kiwix_client.search_kiwix(
+                pending = self.kiwix_client.search_kiwix(
                     query=query, library="wikipedia" if wiki else library, limit=limit,
                 )
-        except LookupError:
-            zim_hits = []
+            if delta_hits and self.backfill_timeout is not None:
+                zim_hits = await asyncio.wait_for(pending, timeout=self.backfill_timeout)
+            else:
+                zim_hits = await pending
         except Exception:
             if not delta_hits:
                 raise

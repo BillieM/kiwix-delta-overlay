@@ -807,6 +807,15 @@ class DeltaStore:
         return {"purged_tombstones": purged}
 
     @_serialized
+    def list_libraries(self) -> dict[str, int]:
+        """Count active documents by library without reading the FTS index."""
+        return dict(self._conn.execute(
+            """SELECT library, COUNT(*) AS cnt FROM documents
+               WHERE deleted = 0 AND typeof(library) = 'text' AND library != ''
+               GROUP BY library ORDER BY cnt DESC, library"""
+        ))
+
+    @_serialized
     def stats(self) -> dict[str, Any]:
         active = self._conn.execute("SELECT COUNT(*) FROM documents WHERE deleted = 0").fetchone()[0]
         tombstones = self._conn.execute("SELECT COUNT(*) FROM documents WHERE deleted = 1").fetchone()[0]
@@ -814,12 +823,7 @@ class DeltaStore:
         fts_rows = self._conn.execute("SELECT COUNT(*) FROM documents_fts").fetchone()[0]
         latest = self._conn.execute("SELECT MAX(fetched_at) FROM documents").fetchone()[0] or ""
 
-        by_library = {
-            r["library"]: r["cnt"]
-            for r in self._conn.execute(
-                "SELECT library, COUNT(*) AS cnt FROM documents WHERE deleted = 0 GROUP BY library ORDER BY cnt DESC, library"
-            ).fetchall()
-        }
+        by_library = self.list_libraries()
         by_source = {
             r["source_id"]: r["cnt"]
             for r in self._conn.execute(
