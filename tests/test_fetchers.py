@@ -105,8 +105,9 @@ class SimulatedOutages(unittest.TestCase):
         self.transport.reset_mock()
 
     def test_abort_batch_then_retry_without_data_loss(self):
+        from http.client import IncompleteRead
         for check in [True, False]:
-            for failure in [TimeoutError(), self.response(429, {}, b""), self.response(503, {}, b"")]:
+            for failure in [TimeoutError(), IncompleteRead(b"partial"), self.response(429, {}, b""), self.response(503, {}, b"")]:
                 self.transport.reset_mock()
                 self.transport.side_effect = [failure]
                 result = self.fetch.sync_titles(["Test", "More", "Last"], check_revids=check)

@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
+from http.client import HTTPException
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
@@ -347,7 +348,7 @@ class WikipediaDeltaFetcher:
         if check_revids:
             try:
                 rev_info = self._batch_check_revisions(cleaned_titles)
-            except OSError as exc:
+            except (OSError, HTTPException) as exc:
                 # Do not turn one transport outage into N more requests.
                 stats.errors += 1
                 stats.error_messages.append(f"revid batch check failed: {exc}")
@@ -411,7 +412,7 @@ class WikipediaDeltaFetcher:
             except Exception as exc:
                 stats.errors += 1
                 stats.error_messages.append(f"{req_title}: {exc}")
-                if isinstance(exc, OSError):
+                if isinstance(exc, (OSError, HTTPException)):
                     break
                 continue
 

@@ -120,9 +120,14 @@ def resolve_library_alias(library: str | None) -> str | None:
     if raw in ("", "all", "*"):
         return None
     base = _ZIM_DATE_SUFFIX_RE.sub("", raw)
-    for family in ("wikipedia_en", "archlinux", "developer.mozilla.org", "zimgit-post-disaster",
+    wiki = re.fullmatch(r"(wikipedia_[a-z]{2,3}(?:-[a-z]+)*)(?:_.*)?", base)
+    if wiki:
+        return wiki.group(1)
+    for family in ("archlinux", "developer.mozilla.org", "zimgit-post-disaster", "openstreetmap",
                    "libretexts.org_en_med", "medcoe.army.mil_en_borden", "3dprinting.stackexchange"):
-        if base == family or base.startswith(family + "_"):
+        if base == family or base.startswith(family + "_") or (
+            family.endswith(".stackexchange") and (base == family + ".com" or base.startswith(family + ".com_"))
+        ):
             return family
     return _LIBRARY_ALIASES.get(base, _LIBRARY_ALIASES.get(raw, base))
 

@@ -237,3 +237,14 @@ class OfflineOverlay(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(self.store.list_libraries().items()), [("a", 1), ("z", 1)])
         self.writer.mark_deleted("a")
         self.assertEqual(self.store.list_libraries(), {"z": 1})
+
+    def test_real_family_boundaries(self):
+        for i, (alias, library) in enumerate([
+            ("3dprint", "3dprinting.stackexchange.com_en_all_2026-08"),
+            ("osm", "openstreetmap_en_all_2026-08"),
+            ("wikipedia_fr", "wikipedia_fr_all_maxi_2026-08"),
+        ]):
+            self.add(str(i), library=library)
+            self.assertEqual(self.store.search("Scope", alias)[0].doc_id, str(i))
+            self.assertEqual(self.store.find_by_title_or_path("Scope", alias).doc_id, str(i))
+        self.assertFalse(self.store.search("Scope", "wikipedia_en"))
