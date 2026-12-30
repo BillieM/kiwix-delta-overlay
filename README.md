@@ -1,5 +1,7 @@
 # Kiwix Delta
 
+**Paired release 0.1.1** · [Download both wheels together](https://github.com/BillieM/kiwix-mcp-server/releases/tag/v0.1.1). For overlay search, install both in a fresh environment and switch them together. Older Delta builds can silently fall back to ZIM-only search. Keep a consistent database backup before opening an older index for writing.
+
 Search new notes and selected Wikipedia updates alongside an existing Kiwix library. This unofficial Python tool keeps a separate SQLite FTS5 index and leaves the ZIM files untouched.
 
 An example use case is an offline reference collection with a field guide that changes every week. Index the guide locally, update just the pages that changed, and use the optional [MCP server](https://github.com/BillieM/kiwix-mcp-server) to search both collections. Matching overlay documents appear first, with their origin and fetch date.

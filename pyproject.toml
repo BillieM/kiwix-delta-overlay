@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kiwix-delta"
-version = "0.1.0"
+version = "0.1.1"
 description = "Incremental SQLite FTS5 delta overlay for immutable Kiwix ZIM libraries"
 readme = "README.md"
 requires-python = ">=3.10"
