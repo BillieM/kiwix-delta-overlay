@@ -33,6 +33,21 @@ def check(root, db, action):
             assert not store.search("orbit")
             assert store.find_by_title_or_path("/delta/local/a").content == "galaxy"
             assert store.stats()["fts_indexed"] == 2
+            # Legacy writers reallocate FTS IDs and leave the migration column
+            # unchanged. Force both a moved ID and a new unmapped document.
+            save("a", "Telescope", "rollback")
+            save("c", "Comet", "rollback")
+        elif action == "resume":
+            assert len(store.search("rollback")) == 2
+            save("a", "Telescope", "resumed")
+            save("c", "Comet", "resumed")
+            assert store.stats()["fts_indexed"] == 3
+            assert len(store.search("resumed")) == 2
+            assert not store.search("rollback")
+            assert [hit.doc_id for hit in store.search("galaxy")] == ["b"]
+            store.mark_deleted("c")
+            assert store.stats()["fts_indexed"] == 2
+            assert [hit.doc_id for hit in store.search("resumed")] == ["a"]
         else:
             raise ValueError(action)
 
@@ -53,10 +68,11 @@ def run(previous, candidate):
                            check=True, cwd=repo)
             subprocess.run(["tar", "-xf", archive, "-C", target], check=True)
 
-        for label, action in (("old", "seed"), ("new", "read"), ("new", "update"), ("old", "rollback")):
+        for label, action in (("old", "seed"), ("new", "read"), ("new", "update"), ("old", "rollback"),
+                              ("new", "resume")):
             subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), "--fixture",
                             directory / label, directory / "test.db", action], cwd=directory, check=True)
-    print("Read-only digest unchanged. Previous reader accepted current updates and inserts.")
+    print("Read-only digest unchanged. Previous writer and resumed index passed.")
 
 
 if __name__ == "__main__":

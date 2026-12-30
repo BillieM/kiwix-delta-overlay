@@ -288,3 +288,32 @@ class OfflineOverlay(unittest.IsolatedAsyncioTestCase):
                             [(h.doc_id, h.score, h.snippet) for h in hits],
                             [(r[0], -r[1], re.sub(r"\s+", " ", r[2].strip())) for r in reference[:limit]],
                         )
+
+    def test_legacy_writer_reused_a_rowid_owned_by_another_document(self):
+        for action in ("rewrite", "delete"):
+            with self.subTest(action=action), DeltaStore(":memory:") as store:
+                def save(key, text):
+                    store.upsert_document(doc_id=key, source_id="s", library="notes",
+                                          title=key, path=f"/delta/notes/{key}", content=text)
+
+                save("a", "old")
+                save("b", "keep")
+                # Model a legacy delete and reinsert with swapped FTS IDs.
+                with store._conn as db:
+                    db.execute("UPDATE documents_fts SET rowid = rowid + 10")
+                    db.execute("UPDATE documents_fts SET rowid = 13 - rowid")
+                if action == "rewrite":
+                    save("a", "new")
+                    self.assertEqual([r.doc_id for r in store.search("new")], ["a"])
+                else:
+                    store.mark_deleted("a")
+                self.assertFalse(store.search("old"))
+                self.assertEqual([r.doc_id for r in store.search("keep")], ["b"])
+                self.assertEqual(store.stats()["fts_indexed"], 2 if action == "rewrite" else 1)
+
+    def test_filter_does_not_confuse_group_and_exact_families(self):
+        self.add("a", library="physics.stackexchange.com_en_all_2026-08")
+        self.add("b", library="private_notes")
+        for selector in ["physics", "science", "physics", "science"]:
+            self.assertEqual([h.doc_id for h in self.store.search("Scope", selector)], ["a"])
+            self.assertFalse(self.store.search("Scope", "notes"))

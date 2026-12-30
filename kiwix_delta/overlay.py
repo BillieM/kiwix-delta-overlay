@@ -96,22 +96,27 @@ class KiwixBackendProtocol(Protocol):
     ) -> dict[str, Any]: ...
 
 
-def _extract_markdown_sections(content: str) -> tuple[list[str], list[tuple[str, str]]]:
+def _extract_markdown_sections(content: str) -> tuple[list[str], list[tuple[tuple[str, ...], str]]]:
     sections: list[str] = []
-    blocks: list[tuple[str, str]] = []
-    current = "Lead"
+    blocks: list[tuple[tuple[str, ...], str]] = []
+    current = ("Lead",)
+    ancestors: list[tuple[int, str]] = []
     buf: list[str] = []
 
     for line in content.splitlines():
-        m = re.match(r"^(#{2,5})\s+(.+?)\s*$", line)
+        m = re.match(r"^(#{2,6})\s+(.+?)\s*$", line)
         if m:
             if buf:
                 blocks.append((current, "\n".join(buf).strip()))
                 buf = []
             heading = m.group(2).strip()
-            if len(m.group(1)) == 2:
+            level = len(m.group(1))
+            while ancestors and ancestors[-1][0] >= level:
+                ancestors.pop()
+            ancestors.append((level, heading))
+            if level == 2:
                 sections.append(heading)
-            current = heading
+            current = tuple(name for _, name in ancestors)
             buf.append(line)
         else:
             buf.append(line)
@@ -127,12 +132,12 @@ def format_delta_article(
     max_chars: int = 12000,
 ) -> dict[str, Any]:
     """Format a `DeltaDocument` to match `KiwixClient.get_kiwix_article()` + provenance."""
-    max_chars = max(500, min(int(max_chars), 50000))
+    max_chars = max(0, min(int(max_chars), 50000))
     sections, blocks = _extract_markdown_sections(doc.content)
 
     if section:
         needle = section.strip().lower()
-        filtered = [txt for sec, txt in blocks if needle in sec.lower() and txt]
+        filtered = [txt for sec, txt in blocks if txt and any(needle in name.lower() for name in sec)]
         if not filtered:
             avail = ", ".join(sections[:25]) or "none"
             body = f"Section matching {section!r} not found. Available sections: {avail}"
@@ -145,11 +150,15 @@ def format_delta_article(
     if len(body) > max_chars:
         truncated = True
         suffix = "\n\n...[truncated]"
-        budget = max_chars - len(suffix)
+        if sections:
+            listing = "\nAvailable sections: " + ", ".join(sections[:30])
+            if len(listing) + len(suffix) <= max_chars // 3:
+                suffix += listing
+        budget = max(0, max_chars - len(suffix))
         cut = body[:budget].rsplit("\n", 1)[0]
         if len(cut) < budget * 0.7:
             cut = body[:budget]
-        body = cut.rstrip() + suffix
+        body = cut.rstrip() + suffix[:max_chars]
 
     return {
         "title": doc.title,
@@ -260,6 +269,9 @@ class OverlayClient:
         self.kiwix_client = kiwix_client
         self.backfill_timeout = backfill_timeout
         self.backfill_context = backfill_context
+
+    def list_delta_libraries(self) -> list[dict[str, Any]]:
+        return self.store.list_delta_libraries()
 
     async def search_kiwix(
         self, query: str, library: str = "all", limit: int = 8,

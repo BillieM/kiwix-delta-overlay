@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from http.client import HTTPException
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import BinaryIO, Callable, Iterable, Sequence
 
 from .store import DeltaStore, sha256_text, utc_now_iso
 
@@ -53,24 +53,52 @@ class HttpResponse:
 HttpTransport = Callable[[str, dict[str, str], float], HttpResponse]
 
 
+def _validate_http_url(url: str) -> None:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Expected an HTTP or HTTPS URL")
+
+
+class _NoAutoRedirect(urllib.request.HTTPRedirectHandler):
+    # urllib's default handler consumes the entire redirect body before following.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _read_response(stream: BinaryIO, max_bytes: int = 10 * 1024 * 1024) -> bytes:
+    body = stream.read(max_bytes + 1)
+    if len(body) > max_bytes:
+        raise ValueError(f"HTTP response exceeds {max_bytes} bytes")
+    return body
+
+
 def default_http_transport(url: str, headers: dict[str, str], timeout: float) -> HttpResponse:
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return HttpResponse(
-                status=resp.status,
-                headers=dict(resp.headers.items()),
-                body=resp.read(),
-                url=resp.geturl(),
-            )
-    except urllib.error.HTTPError as exc:
-        body = exc.read() if exc.fp is not None else b""
-        return HttpResponse(
-            status=exc.code,
-            headers=dict(exc.headers.items()) if exc.headers else {},
-            body=body,
-            url=url,
-        )
+    _validate_http_url(url)
+    opener = urllib.request.build_opener(_NoAutoRedirect())
+    for _ in range(11):
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                return HttpResponse(
+                    status=resp.status,
+                    headers=dict(resp.headers.items()),
+                    body=_read_response(resp),
+                    url=resp.geturl(),
+                )
+        except urllib.error.HTTPError as exc:
+            with exc:
+                location = exc.headers.get("Location") if exc.headers else None
+                if exc.code in (301, 302, 303, 307, 308) and location:
+                    url = urllib.parse.urljoin(url, location)
+                    _validate_http_url(url)
+                    continue
+                return HttpResponse(
+                    status=exc.code,
+                    headers=dict(exc.headers.items()) if exc.headers else {},
+                    body=_read_response(exc) if exc.fp is not None else b"",
+                    url=url,
+                )
+    raise ValueError("Too many HTTP redirects")
 
 
 @dataclass
@@ -122,7 +150,7 @@ class _ReadableHTMLParser(HTMLParser):
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self._skip_depth = 0
+        self._skip_stack: list[str] = []
         self._in_title = False
         self._in_h1 = False
         self._title_parts: list[str] = []
@@ -137,16 +165,12 @@ class _ReadableHTMLParser(HTMLParser):
         classes = set(attr_map.get("class", "").split())
 
         if t in self._VOID_TAGS:
-            if t == "br" and not self._skip_depth and not classes & self._SKIP_CLASSES:
+            if t == "br" and not self._skip_stack and not classes & self._SKIP_CLASSES:
                 self._chunks.append("\n")
             return
 
-        if self._skip_depth > 0:
-            self._skip_depth += 1
-            return
-
-        if t in self._SKIP_TAGS or (classes & self._SKIP_CLASSES):
-            self._skip_depth = 1
+        if self._skip_stack or t in self._SKIP_TAGS or classes & self._SKIP_CLASSES:
+            self._skip_stack.append(t)
             return
 
         if t == "title":
@@ -166,8 +190,12 @@ class _ReadableHTMLParser(HTMLParser):
         # HTMLParser also emits an end event for XHTML-style <img/> etc.
         if t in self._VOID_TAGS:
             return
-        if self._skip_depth > 0:
-            self._skip_depth -= 1
+        if self._skip_stack:
+            # Closing a parent implicitly closes optional descendants.
+            for i in range(len(self._skip_stack) - 1, -1, -1):
+                if self._skip_stack[i] == t:
+                    del self._skip_stack[i:]
+                    break
             return
 
         if t == "title":
@@ -184,7 +212,7 @@ class _ReadableHTMLParser(HTMLParser):
             self._chunks.append("\n\n")
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth > 0:
+        if self._skip_stack:
             return
         if self._in_title:
             self._title_parts.append(data)
@@ -254,7 +282,9 @@ class WikipediaDeltaFetcher:
         transport: HttpTransport | None = None,
     ) -> None:
         self.store = store
-        self.lang = lang.strip().lower() or "en"
+        if not re.fullmatch(r"[a-z]{2,12}(?:-[a-z0-9]{1,8})*", lang):
+            raise ValueError("Invalid Wikipedia language code")
+        self.lang = lang
         self.library = library or f"wikipedia_{self.lang}"
         self.source_id = source_id or f"wikipedia_{self.lang}"
         self.timeout = timeout
@@ -294,14 +324,13 @@ class WikipediaDeltaFetcher:
             )
             url = f"{self.api_base}?{params}"
             resp = self.transport(url, {"User-Agent": self.user_agent, "Accept": "application/json"}, self.timeout)
-            if resp.status == 429 or resp.status >= 500:
-                raise OSError(f"revision service HTTP {resp.status}")
             if resp.status != 200:
-                continue
-            try:
-                payload = json.loads(resp.text)
-            except json.JSONDecodeError:
-                continue
+                retry = resp.header("Retry-After")
+                hint = f" (Retry-After: {retry})" if retry else ""
+                raise RuntimeError(f"HTTP {resp.status}{hint}")
+            payload = json.loads(resp.text)
+            if "error" in payload or "query" not in payload:
+                raise RuntimeError("MediaWiki revision query failed")
 
             query_obj = payload.get("query") or {}
             # Track normalization and redirect mappings back to requested title
@@ -348,14 +377,11 @@ class WikipediaDeltaFetcher:
         if check_revids:
             try:
                 rev_info = self._batch_check_revisions(cleaned_titles)
-            except (OSError, HTTPException) as exc:
-                # Do not turn one transport outage into N more requests.
+            except Exception as exc:
                 stats.errors += 1
                 stats.error_messages.append(f"revid batch check failed: {exc}")
                 stats.duration_ms = (time.perf_counter() - t0) * 1000.0
                 return stats
-            except (ValueError, TypeError, AttributeError, KeyError) as exc:
-                stats.error_messages.append(f"invalid revid batch response: {exc}")
 
         for req_title in cleaned_titles:
             stats.checked += 1
@@ -388,20 +414,25 @@ class WikipediaDeltaFetcher:
                     remote_revid
                     and state is not None
                     and state.revid == remote_revid
-                    and state.doc_id
+                    and state.doc_id == self._doc_id(resolved_title)
                     and self.store.get(state.doc_id) is not None
                 ):
                     stats.skipped += 1
                     continue
 
             # Layer 2: Conditional GET via Wikipedia REST API
-            slug = urllib.parse.quote(re.sub(r"\s+", "_", resolved_title), safe="/():,-'._~!")
+            if (re.search(r"[\x00-\x1f\x7f-\x9f]", resolved_title)
+                    or any(part in {".", ".."} for part in resolved_title.split("/"))):
+                stats.errors += 1
+                stats.error_messages.append(f"{req_title!r}: invalid Wikipedia title")
+                continue
+            slug = urllib.parse.quote(re.sub(r"\s+", "_", resolved_title), safe="():,-'._~!")
             rest_url = f"{self.rest_base}/page/html/{slug}"
             headers = {
                 "User-Agent": self.user_agent,
                 "Accept": "text/html; charset=utf-8",
             }
-            if state is not None:
+            if state is not None and state.doc_id == self._doc_id(resolved_title):
                 if state.etag:
                     headers["If-None-Match"] = state.etag
                 if state.last_modified:
@@ -416,13 +447,9 @@ class WikipediaDeltaFetcher:
                     break
                 continue
 
-            if resp.status == 429 or resp.status >= 500:
-                stats.errors += 1
-                stats.error_messages.append(f"{req_title}: HTTP {resp.status}, retry sync later")
-                break
-
             if resp.status == 304:
-                if not state or not self.store.get(state.doc_id) or (remote_revid and remote_revid != state.revid):
+                if (not state or state.doc_id != self._doc_id(resolved_title)
+                        or not self.store.get(state.doc_id) or (remote_revid and remote_revid != state.revid)):
                     stats.errors += 1
                     stats.error_messages.append(f"{req_title}: 304 without matching local revision")
                     continue
@@ -439,7 +466,11 @@ class WikipediaDeltaFetcher:
 
             if resp.status != 200:
                 stats.errors += 1
-                stats.error_messages.append(f"{req_title}: HTTP {resp.status}")
+                retry = resp.header("Retry-After")
+                hint = f" (Retry-After: {retry})" if retry else ""
+                stats.error_messages.append(f"{req_title}: HTTP {resp.status}{hint}")
+                if resp.status == 429 or resp.status >= 500 or retry:
+                    break
                 continue
 
             parsed_title, body_text = extract_text_from_html(resp.text)
@@ -451,12 +482,12 @@ class WikipediaDeltaFetcher:
 
             etag = resp.header("ETag")
             last_modified = resp.header("Last-Modified")
-            body_revid = _parse_etag_revid(etag)
-            if remote_revid and body_revid and remote_revid != body_revid:
+            rest_revid = _parse_etag_revid(etag)
+            if remote_revid and rest_revid and remote_revid != rest_revid:
                 stats.errors += 1
-                stats.error_messages.append(f"{req_title}: revision and body disagree, retry sync later")
+                stats.error_messages.append(f"{req_title}: REST revision {rest_revid} differs from {remote_revid}")
                 continue
-            effective_revid = remote_revid or body_revid
+            effective_revid = remote_revid or rest_revid
             summary = _extract_summary(body_text)
             doc_id = self._doc_id(final_title)
             updated_at = remote_ts or utc_now_iso()
@@ -586,6 +617,8 @@ class LocalDocsDeltaFetcher:
             for e in (extensions or DEFAULT_LOCAL_EXTENSIONS)
         )
         self.ignore_dirs = frozenset(ignore_dirs or DEFAULT_IGNORE_DIRS)
+        if max_file_bytes < 0:
+            raise ValueError("max_file_bytes must be non-negative")
         self.max_file_bytes = max_file_bytes
 
     def _iter_files(self, root: Path) -> Iterable[tuple[Path, int]]:
@@ -644,7 +677,8 @@ class LocalDocsDeltaFetcher:
 
             if st.st_size > self.max_file_bytes:
                 seen_keys.discard(item_key)
-                stats.skipped += 1
+                if item_key not in existing_states:
+                    stats.skipped += 1
                 continue
 
             state = existing_states.get(item_key)
@@ -674,7 +708,8 @@ class LocalDocsDeltaFetcher:
                     data = stream.read(self.max_file_bytes + 1)
                     if len(data) > self.max_file_bytes:
                         seen_keys.discard(item_key)
-                        stats.skipped += 1
+                        if state is None:
+                            stats.skipped += 1
                         continue
                     after = os.fstat(fd)
                     if (after.st_size, after.st_mtime_ns) != (st.st_size, st.st_mtime_ns):

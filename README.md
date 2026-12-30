@@ -39,8 +39,8 @@ Search ties use update time and document ID. A custom library name matches its o
 
 - Choose a persistent location with `KIWIX_DELTA_DB` or `kiwix-delta --db PATH`. The default is `~/.local/share/kiwix-delta/delta.db`.
 - For each directory use a distinct, stable source and library, for example `kiwix-delta sync-local ./guides --source field-guides --library guides --ext .md,.txt`. A sync treats the selected files as the complete current contents of that source. Reusing a source for another directory or narrowing the extension filter can mark previous documents deleted.
-- Files over 2 MiB are skipped. A previously indexed file that becomes oversized is tombstoned on a successful scan. Local indexing ignores hidden files and symlinks. By default it can include configuration files such as JSON and YAML. Only index material you intend to expose to readers. The database contains text and local paths in plain form.
-- Deleted documents disappear from search. `kiwix-delta prune --older-than-days 30` removes old deletion records. Keep the original documents backed up independently.
+- Files over 2 MiB are skipped and any previously indexed version is removed from delta search. Local indexing ignores hidden files and symlinks. By default it can include configuration files such as JSON and YAML. Only index material you intend to expose to readers. The database contains text and local paths in plain form.
+- Tombstones remove documents from delta search and lookup. The overlay can still return an older copy from a static ZIM. `kiwix-delta prune --older-than-days 30` removes old deletion records. Keep the original documents backed up independently.
 
 ## Optional Wikipedia updates
 
@@ -68,4 +68,4 @@ The suite uses temporary indexes and simulated HTTP responses. No ZIM files, Wik
 
 ### Synthetic rollback check
 
-From a trusted Git checkout, run `python3 -I tools/check_compatibility.py 5ab8c7f HEAD`. This creates an index with the older code in a temporary directory, verifies that the candidate reader leaves the database digest unchanged, writes an update and an insert, then opens the result with the previous code. It requires no existing database. No schema change is required for this revision. Switching back to older code does not undo document sync operations.
+From a trusted Git checkout, run `python3 -I tools/check_compatibility.py 5ab8c7f HEAD`. This creates an index with the older code in a temporary directory, verifies that the candidate reader leaves the database digest unchanged, writes an update and an insert, then opens the result with the previous code. It requires no existing database. The first writable open of a pre-audit index adds the audit's `fts_rowid` mapping and checkpoint index. Readers skip migration. The check exercises a rollback writer followed by new writes and deletion on return. A legacy writer can leave stale IDs. The reconciled writer checks ownership on changes, without bulk repair of existing orphan rows. Keep an untouched pre-migration copy if you need the exact old schema and contents. Avoid mixing writer versions. Switching back to older code does not undo document sync operations.
